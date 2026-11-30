@@ -1,0 +1,60 @@
+name: Build Unsigned iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-unsigned-ipa:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Simulator clean build verification
+        run: |
+          xcodebuild \
+            -project JMReader.xcodeproj \
+            -scheme JMReader \
+            -destination 'generic/platform=iOS Simulator' \
+            clean build
+
+      - name: Build unsigned Release iphoneos IPA
+        run: chmod +x ./build_unsigned_ipa.sh && ./build_unsigned_ipa.sh
+
+      - name: Verify JMReader-unsigned.ipa
+        run: |
+          test -s JMReader-unsigned.ipa
+          ipa_listing="$(unzip -l JMReader-unsigned.ipa)"
+          printf '%s\n' "$ipa_listing"
+          grep -Fq "Payload/JMReader.app/JMReader" <<< "$ipa_listing"
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JMReader-unsigned
+          path: JMReader-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Attach unsigned IPA to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: JMReader-unsigned.ipa
+          generate_release_notes: true
