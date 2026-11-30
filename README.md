@@ -98,6 +98,19 @@ chmod +x ./build_unsigned_ipa.sh
 └── .github/workflows/          # GitHub Actions 自动化构建与发布工作流
 ```
 
+## 致谢与参考
+
+JMReader 在协议实现、架构分层、阅读与离线导出体验上参考并致敬以下开源项目：
+
+- **[hect0x7/JMComic-Crawler-Python](https://github.com/hect0x7/JMComic-Crawler-Python)**：移动端 API 协议常量、动态域名热更新与解密方案，以及图片四阶段切片反混淆算法的上游参考。
+- **[youshen2/PicaX](https://github.com/youshen2/PicaX)**：原生 SwiftUI（`@Observable` / `NavigationStack`）工程架构、离线书架管理、坏页校验补下与 `.cbz` / `.pdf` 导出体验参考。
+- **[LovelyFlash/JMComic-HarmonyOS](https://github.com/LovelyFlash/JMComic-HarmonyOS)**：移动端零第三方依赖分层规范、AES-256-ECB 解密填充兼容处理，以及模板接口签名与切片还原实现参考。
+- **[BB-CHICKEN/venera-jm](https://github.com/BB-CHICKEN/venera-jm)**：加密响应数据解析与阅读器内图床分流切换体验参考。
+- **[liweimin39/JmViewer](https://github.com/liweimin39/JmViewer)**：本地漫画目录组织与离线文件管理设计参考。
+- **[ming-qwq520/jmcomic-flutter](https://github.com/ming-qwq520/jmcomic-flutter)**：直连移动端加密 JSON 接口、从协议层消除网页广告的纯原生客户端路线参考。
+
+同时感谢 **[SideStore](https://github.com/SideStore/SideStore)**、**[AltStore](https://github.com/altstoreio/AltStore)** 与 **[LiveContainer](https://github.com/LiveContainer/LiveContainer)** 为 iOS 无签名 IPA 自签运行提供生态支持。
+
 ## 说明
 
 本项目仅供个人学习 SwiftUI、Swift 6 并发与 iOS 原生开发参考。请勿用于商业用途，下载的离线内容请遵守当地法律法规与版权要求。
