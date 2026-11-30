@@ -109,8 +109,6 @@ JMReader 在协议实现、架构分层、阅读与离线导出体验上参考�
 - **[liweimin39/JmViewer](https://github.com/liweimin39/JmViewer)**：本地漫画目录组织与离线文件管理设计参考。
 - **[ming-qwq520/jmcomic-flutter](https://github.com/ming-qwq520/jmcomic-flutter)**：直连移动端加密 JSON 接口、从协议层消除网页广告的纯原生客户端路线参考。
 
-同时感谢 **[SideStore](https://github.com/SideStore/SideStore)**、**[AltStore](https://github.com/altstoreio/AltStore)** 与 **[LiveContainer](https://github.com/LiveContainer/LiveContainer)** 为 iOS 无签名 IPA 自签运行提供生态支持。
-
 ## 说明
 
 本项目仅供个人学习 SwiftUI、Swift 6 并发与 iOS 原生开发参考。请勿用于商业用途，下载的离线内容请遵守当地法律法规与版权要求。
