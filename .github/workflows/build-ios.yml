@@ -148,12 +148,13 @@ jobs:
               echo "warning: unable to fetch prior GitHub releases; continuing with available history" >&2
             fi
 
-            existing_body="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq '.body // ""' 2>/dev/null || true)"
-            if [[ -n "${existing_body//[[:space:]]/}" ]]; then
+            notes=""
+            if existing_body_raw="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq '.body // ""' 2>/dev/null)" \
+              && [[ -n "${existing_body_raw//[[:space:]]/}" ]]; then
               has_existing_release_body="true"
-              notes="$existing_body"
-            else
-              notes="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f "tag_name=${RELEASE_TAG}" --jq '.body // ""' 2>/dev/null || true)"
+              notes="$existing_body_raw"
+            elif generated_notes="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f "tag_name=${RELEASE_TAG}" --jq '.body // ""' 2>/dev/null)"; then
+              notes="$generated_notes"
             fi
             if [[ -n "${notes//[[:space:]]/}" ]]; then
               printf '%s\n' "$notes" > "$release_notes_file"
