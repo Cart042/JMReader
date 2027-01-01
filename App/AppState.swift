@@ -213,6 +213,12 @@ public final class AppState {
         }
     }
 
+    public var isAutoUpdateCheckEnabled: Bool {
+        didSet {
+            userDefaults.set(isAutoUpdateCheckEnabled, forKey: JMAppUpdateChecker.autoCheckEnabledDefaultsKey)
+        }
+    }
+
     public private(set) var currentUser: JMUserProfile? = nil
     public var isLoggedIn: Bool { currentUser != nil }
     public private(set) var isAuthenticatingAccount: Bool = false
@@ -243,6 +249,29 @@ public final class AppState {
     public var apiDomainLatencies: [String: JMDomainLatency] = [:]
     public var isMeasuringDomains: Bool = false
 
+    public var availableUpdate: JMAppRelease? = nil {
+        didSet {
+            guard oldValue?.id != availableUpdate?.id else { return }
+            let nextReleaseId = availableUpdate?.id
+            if let activeDownloadId = downloadingIPAReleaseId, activeDownloadId != nextReleaseId {
+                cancelIPADownload()
+            }
+            if let cachedReleaseId = downloadedIPAReleaseId, cachedReleaseId != nextReleaseId {
+                invalidateDownloadedIPA()
+            }
+        }
+    }
+    public var latestCheckedRelease: JMAppRelease? = nil
+    public private(set) var isCheckingForUpdate: Bool = false
+    public private(set) var updateStatusMessage: String? = nil
+    public private(set) var isDownloadingIPA: Bool = false
+    public private(set) var ipaDownloadProgress: Double? = nil
+    public private(set) var downloadedIPAFileURL: URL? = nil
+    public private(set) var downloadedIPAReleaseId: String? = nil
+    public private(set) var ipaDownloadCompletionCount: UInt64 = 0
+    public var updateErrorMessage: String? = nil
+    public var isUpdateSheetPresented: Bool = false
+
     private let userDefaults: UserDefaults
     private var modelContext: ModelContext?
     private var reauthDepth: Int = 0
@@ -262,6 +291,12 @@ public final class AppState {
     private var networkWarmUpTaskId: UUID? = nil
     private var connectionWarmUpTask: Task<Void, Never>? = nil
     private var connectionWarmUpTaskId: UUID? = nil
+    private var updateCheckTask: Task<Void, Never>? = nil
+    private var updateCheckTaskId: UUID? = nil
+    private var updateCheckTaskIsManual: Bool = false
+    private var ipaDownloadTask: Task<URL?, Never>? = nil
+    private var ipaDownloadTaskId: UUID? = nil
+    private var downloadingIPAReleaseId: String? = nil
     private var userApiSelectionVersion: UInt64 = 0
     private var userImageSelectionVersion: UInt64 = 0
     private var domainMeasurementDepth: Int = 0
@@ -289,6 +324,7 @@ public final class AppState {
         self.appearanceMode = rawMode.flatMap(JMAppearanceMode.init(rawValue:)) ?? .system
         self.isClipboardDetectionEnabled = (userDefaults.object(forKey: Self.clipboardDetectionEnabledDefaultsKey) as? Bool) ?? true
         self.isAutoDailyCheckInEnabled = (userDefaults.object(forKey: Self.autoDailyCheckInEnabledDefaultsKey) as? Bool) ?? true
+        self.isAutoUpdateCheckEnabled = (userDefaults.object(forKey: JMAppUpdateChecker.autoCheckEnabledDefaultsKey) as? Bool) ?? true
     }
 
     // MARK: - Appearance Management
@@ -1821,6 +1857,234 @@ public final class AppState {
             }
             try? activeContext.save()
             self.pendingHistorySaveTask = nil
+        }
+    }
+
+    // MARK: - App Updates (GitHub Releases & LiveContainer)
+
+    public func validDownloadedIPAURL(for releaseId: String) -> URL? {
+        guard downloadedIPAReleaseId == releaseId,
+              let url = downloadedIPAFileURL,
+              FileManager.default.fileExists(atPath: url.path) else {
+            return nil
+        }
+        return url
+    }
+
+    public func invalidateDownloadedIPA() {
+        downloadedIPAFileURL = nil
+        downloadedIPAReleaseId = nil
+    }
+
+    public func checkForUpdates(
+        manual: Bool,
+        checker: JMAppUpdateChecker = .shared
+    ) async {
+        if !manual {
+            guard isAutoUpdateCheckEnabled else { return }
+            if let existingTask = updateCheckTask {
+                await existingTask.value
+                return
+            }
+            guard await checker.shouldPerformAutomaticCheck() else { return }
+            guard !Task.isCancelled, isAutoUpdateCheckEnabled else { return }
+            if let existingTask = updateCheckTask {
+                await existingTask.value
+                return
+            }
+        } else if let existingTask = updateCheckTask {
+            if updateCheckTaskIsManual {
+                await existingTask.value
+                return
+            }
+            existingTask.cancel()
+            updateCheckTask = nil
+            updateCheckTaskId = nil
+            updateCheckTaskIsManual = false
+        }
+
+        let taskId = UUID()
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.updateCheckTaskId == taskId {
+                    self.updateCheckTask = nil
+                    self.updateCheckTaskId = nil
+                    self.updateCheckTaskIsManual = false
+                    self.isCheckingForUpdate = false
+                }
+            }
+
+            do {
+                let result = try await checker.checkForUpdates(force: manual)
+                guard !Task.isCancelled, self.updateCheckTaskId == taskId else { return }
+                switch result {
+                case let .updateAvailable(_, release):
+                    if let activeDownloadId = self.downloadingIPAReleaseId, activeDownloadId != release.id {
+                        self.cancelIPADownload()
+                    }
+                    if self.downloadedIPAReleaseId != release.id {
+                        self.invalidateDownloadedIPA()
+                    }
+                    self.availableUpdate = release
+                    self.latestCheckedRelease = release
+                    self.updateStatusMessage = "发现新版本 v\(release.version)"
+                    self.updateErrorMessage = nil
+                    if manual {
+                        self.isUpdateSheetPresented = true
+                    }
+
+                case let .upToDate(currentVersion, latestRelease):
+                    let hadAvailableUpdate = self.availableUpdate != nil
+                    self.cancelIPADownload()
+                    self.invalidateDownloadedIPA()
+                    self.availableUpdate = nil
+                    self.latestCheckedRelease = latestRelease
+                    if manual {
+                        self.updateStatusMessage = "当前已是最新版本 (v\(currentVersion))"
+                        self.updateErrorMessage = nil
+                    } else if hadAvailableUpdate {
+                        self.updateStatusMessage = nil
+                    }
+
+                case let .noReleasesFound(currentVersion):
+                    let hadAvailableUpdate = self.availableUpdate != nil
+                    self.cancelIPADownload()
+                    self.invalidateDownloadedIPA()
+                    self.availableUpdate = nil
+                    self.latestCheckedRelease = nil
+                    if manual {
+                        self.updateStatusMessage = "GitHub 仓库暂无可下载的 Release（当前 v\(currentVersion)）"
+                        self.updateErrorMessage = nil
+                    } else if hadAvailableUpdate {
+                        self.updateStatusMessage = nil
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch let urlError as URLError where urlError.code == .cancelled && Task.isCancelled {
+                return
+            } catch {
+                guard !Task.isCancelled, self.updateCheckTaskId == taskId else { return }
+                if manual {
+                    self.updateErrorMessage = error.localizedDescription
+                }
+            }
+        }
+
+        updateCheckTask = task
+        updateCheckTaskId = taskId
+        updateCheckTaskIsManual = manual
+        isCheckingForUpdate = true
+        if manual {
+            updateErrorMessage = nil
+        }
+        await task.value
+    }
+
+    @discardableResult
+    public func downloadAvailableUpdateIPA(
+        checker: JMAppUpdateChecker = .shared
+    ) async -> URL? {
+        guard let release = availableUpdate ?? latestCheckedRelease else {
+            updateErrorMessage = JMAppUpdateError.missingIPAAsset.localizedDescription
+            return nil
+        }
+
+        ipaDownloadTask?.cancel()
+        let taskId = UUID()
+        ipaDownloadTaskId = taskId
+        downloadingIPAReleaseId = release.id
+        isDownloadingIPA = true
+        ipaDownloadProgress = nil
+        invalidateDownloadedIPA()
+        updateErrorMessage = nil
+
+        let task = Task<URL?, Never> { @MainActor [weak self] in
+            guard let self else { return nil }
+            defer {
+                if self.ipaDownloadTaskId == taskId {
+                    self.ipaDownloadTask = nil
+                    self.ipaDownloadTaskId = nil
+                    self.downloadingIPAReleaseId = nil
+                    self.isDownloadingIPA = false
+                }
+            }
+
+            do {
+                let fileURL = try await checker.downloadIPA(for: release) { [weak self] progress in
+                    guard let self else { return }
+                    let clamped = progress.isFinite ? min(max(progress, 0.0), 1.0) : 0.0
+                    Task { @MainActor [weak self] in
+                        guard let self, self.ipaDownloadTaskId == taskId, self.isDownloadingIPA else {
+                            return
+                        }
+                        self.ipaDownloadProgress = max(self.ipaDownloadProgress ?? 0.0, clamped)
+                    }
+                }
+                guard !Task.isCancelled,
+                      self.ipaDownloadTaskId == taskId,
+                      (self.availableUpdate ?? self.latestCheckedRelease)?.id == release.id else {
+                    if self.ipaDownloadTaskId == taskId {
+                        self.ipaDownloadProgress = nil
+                    }
+                    return nil
+                }
+                self.ipaDownloadProgress = 1.0
+                self.downloadedIPAFileURL = fileURL
+                self.downloadedIPAReleaseId = release.id
+                self.ipaDownloadCompletionCount &+= 1
+                self.updateErrorMessage = nil
+                return fileURL
+            } catch is CancellationError {
+                if self.ipaDownloadTaskId == taskId {
+                    self.ipaDownloadProgress = nil
+                }
+                return nil
+            } catch let urlError as URLError where urlError.code == .cancelled && Task.isCancelled {
+                if self.ipaDownloadTaskId == taskId {
+                    self.ipaDownloadProgress = nil
+                }
+                return nil
+            } catch {
+                guard !Task.isCancelled, self.ipaDownloadTaskId == taskId else {
+                    return nil
+                }
+                self.ipaDownloadProgress = nil
+                self.updateErrorMessage = error.localizedDescription
+                return nil
+            }
+        }
+
+        ipaDownloadTask = task
+        return await task.value
+    }
+
+    public func cancelIPADownload() {
+        ipaDownloadTask?.cancel()
+        ipaDownloadTask = nil
+        ipaDownloadTaskId = nil
+        downloadingIPAReleaseId = nil
+        isDownloadingIPA = false
+        ipaDownloadProgress = nil
+    }
+
+    public func ignoreAvailableUpdate(
+        checker: JMAppUpdateChecker = .shared
+    ) async {
+        guard let release = availableUpdate else {
+            isUpdateSheetPresented = false
+            return
+        }
+        await checker.ignoreVersion(release.version)
+        if availableUpdate?.id == release.id {
+            cancelIPADownload()
+            invalidateDownloadedIPA()
+            availableUpdate = nil
+            updateErrorMessage = nil
+            updateStatusMessage = "已忽略版本 v\(release.version)"
+            isUpdateSheetPresented = false
+            await checker.cleanupDownloadedIPAs()
         }
     }
 }

@@ -41,6 +41,20 @@
 - **[LiveContainer](https://github.com/LiveContainer/LiveContainer)**：直接导入无签名 IPA 运行。
 - **Xcode 本地编译安装**：克隆仓库后打开 `JMReader.xcodeproj`，在 `Signing & Capabilities` 中选择个人 Apple ID Team 并修改 `Bundle Identifier` 后真机运行。
 
+### LiveContainer 纯容器更新（零 SideStore 名额）
+
+若仅在 LiveContainer（含 LiveContainer + SideStore 合体版）容器内运行 JMReader，可通过以下任一方式完成原地覆盖更新，**不占用 SideStore 3 应用名额**且保留全部本地数据：
+
+- **应用内检查更新 + 分享覆盖（推荐）**：打开「设置 → 应用更新（LiveContainer）」，开启自动检查或手动检查 GitHub Releases 最新版本；检测到新版本后直接在应用内下载 `JMReader-unsigned.ipa` 并通过系统分享导入 LiveContainer 覆盖安装（多任务模式下亦支持一键唤起 `livecontainer://install` 拉取）。
+- **LiveContainer 内置软件源**：在 LiveContainer 的 Sources 页面添加以下源链接（亦可在应用设置页一键添加或复制），同时兼容 AltStore / SideStore：
+  ```text
+  https://github.com/Cart042/JMReader/releases/latest/download/altstore-source.json
+  ```
+- **发布新版本**：推送 `v*` 标签即可触发 GitHub Actions 自动注入版本号、构建 `JMReader-unsigned.ipa` 并生成发布最新 `altstore-source.json`：
+  ```bash
+  git tag v1.x.y && git push origin v1.x.y
+  ```
+
 ## 从源码构建与测试
 
 ### 1. 模拟器构建验证
@@ -71,7 +85,7 @@ chmod +x ./build_unsigned_ipa.sh
 ./build_unsigned_ipa.sh
 ```
 
-构建产物输出至仓库根目录的 `JMReader-unsigned.ipa`。仓库同时配置了 GitHub Actions（`.github/workflows/build-ios.yml`），在推送分支或 `v*` 标签时自动执行模拟器构建校验与无签名 IPA 打包。
+构建产物输出至仓库根目录的 `JMReader-unsigned.ipa`（可选传入环境变量 `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` 覆盖版本号）。仓库同时配置了 GitHub Actions（`.github/workflows/build-ios.yml`），在推送分支或 `v*` 标签时自动执行模拟器构建校验、无签名 IPA 打包，并在 `v*` 标签发布时同步生成并附带 `altstore-source.json`。
 
 ## 目录结构
 
@@ -94,6 +108,7 @@ chmod +x ./build_unsigned_ipa.sh
 │   └── Shared/                 # 剪贴板识别、封面组件、设计规范与离线文件定位
 ├── JMReaderTests/              # 单元测试套件（8 个测试文件）
 ├── JMReader.xcodeproj/         # Xcode 工程配置与共享 Scheme
+├── scripts/                    # LiveContainer / AltStore 软件源生成脚本（altstore-source.json）
 ├── build_unsigned_ipa.sh       # 无签名 Release IPA 打包脚本
 └── .github/workflows/          # GitHub Actions 自动化构建与发布工作流
 ```

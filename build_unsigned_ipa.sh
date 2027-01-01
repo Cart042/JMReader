@@ -25,6 +25,14 @@ fi
 rm -rf "$ARCHIVE_PATH" "$STAGING_DIR" "$IPA_OUTPUT"
 mkdir -p "$ROOT_DIR/build"
 
+XCODEBUILD_EXTRA_ARGS=()
+if [[ -n "${MARKETING_VERSION:-}" ]]; then
+  XCODEBUILD_EXTRA_ARGS+=("MARKETING_VERSION=${MARKETING_VERSION}")
+fi
+if [[ -n "${CURRENT_PROJECT_VERSION:-}" ]]; then
+  XCODEBUILD_EXTRA_ARGS+=("CURRENT_PROJECT_VERSION=${CURRENT_PROJECT_VERSION}")
+fi
+
 xcodebuild archive \
   -project "$ROOT_DIR/JMReader.xcodeproj" \
   -scheme JMReader \
@@ -35,7 +43,8 @@ xcodebuild archive \
   -derivedDataPath "$DERIVED_DATA_PATH" \
   CODE_SIGN_IDENTITY="" \
   CODE_SIGNING_REQUIRED=NO \
-  CODE_SIGNING_ALLOWED=NO
+  CODE_SIGNING_ALLOWED=NO \
+  ${XCODEBUILD_EXTRA_ARGS[@]+"${XCODEBUILD_EXTRA_ARGS[@]}"}
 
 APP_BUNDLE="$ARCHIVE_PATH/Products/Applications/JMReader.app"
 if [[ ! -d "$APP_BUNDLE" ]]; then
@@ -45,6 +54,19 @@ fi
 
 mkdir -p "$STAGING_DIR/Payload"
 cp -R "$APP_BUNDLE" "$STAGING_DIR/Payload/JMReader.app"
+
+INFO_PLIST="$STAGING_DIR/Payload/JMReader.app/Info.plist"
+BUILT_SHORT_VERSION=""
+BUILT_BUNDLE_VERSION=""
+if [[ -f "$INFO_PLIST" ]]; then
+  if [[ -x "/usr/libexec/PlistBuddy" ]]; then
+    BUILT_SHORT_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$INFO_PLIST" 2>/dev/null || true)"
+    BUILT_BUNDLE_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$INFO_PLIST" 2>/dev/null || true)"
+  elif command -v plutil >/dev/null 2>&1; then
+    BUILT_SHORT_VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "$INFO_PLIST" 2>/dev/null || true)"
+    BUILT_BUNDLE_VERSION="$(plutil -extract CFBundleVersion raw -o - "$INFO_PLIST" 2>/dev/null || true)"
+  fi
+fi
 
 mkdir -p "$(dirname "$IPA_OUTPUT")"
 (
@@ -66,3 +88,6 @@ if ! grep -Fq "Payload/JMReader.app/JMReader" <<< "$IPA_CONTENTS"; then
 fi
 
 echo "Created unsigned IPA: $IPA_OUTPUT"
+if [[ -n "$BUILT_SHORT_VERSION" || -n "$BUILT_BUNDLE_VERSION" ]]; then
+  echo "Packaged version: CFBundleShortVersionString=${BUILT_SHORT_VERSION:-<unknown>}, CFBundleVersion=${BUILT_BUNDLE_VERSION:-<unknown>}"
+fi

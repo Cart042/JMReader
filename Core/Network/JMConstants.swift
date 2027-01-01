@@ -48,4 +48,13 @@ public enum JMConstants {
     public static let imageAcceptEncoding = "identity"
     public static let defaultAuthor = "default_author"
     public static let searchPageSize = 80
+
+    public static let githubOwner = "Cart042"
+    public static let githubRepo = "JMReader"
+    public static let githubLatestReleaseURL = "https://api.github.com/repos/Cart042/JMReader/releases/latest"
+    public static let githubReleasesListURL = "https://api.github.com/repos/Cart042/JMReader/releases?per_page=10"
+    public static let githubReleasesPageURL = "https://github.com/Cart042/JMReader/releases"
+    public static let liveContainerSourceURL = "https://github.com/Cart042/JMReader/releases/latest/download/altstore-source.json"
+    public static let preferredIPAAssetName = "JMReader-unsigned.ipa"
+    public static let updateCheckCooldown: TimeInterval = 12 * 60 * 60
 }

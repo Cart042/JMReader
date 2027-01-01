@@ -3462,6 +3462,1680 @@ final class JMStage5FeatureTests: XCTestCase {
         let persistedImgB = await domainManagerB.currentImageDomain()
         XCTAssertEqual(persistedImgB, userChosenImg)
     }
+
+    // MARK: - 14. In-App Update (GitHub Releases & LiveContainer)
+
+    private func makeIsolatedUpdateSuiteName(_ label: String) -> String {
+        let suiteName = "test.JMStage5FeatureTests.update.\(label).\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+            UserDefaults.standard.removePersistentDomain(forName: suiteName)
+        }
+        return suiteName
+    }
+
+    private func makeMockDownloadSession() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [Stage5MockDownloadURLProtocol.self]
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        let session = URLSession(configuration: configuration)
+        addTeardownBlock {
+            session.invalidateAndCancel()
+        }
+        return session
+    }
+
+    private func registerMockDownloadRoute(
+        host: String,
+        behavior: Stage5MockDownloadBehavior,
+        onStarted: (@Sendable () -> Void)? = nil,
+        onStopped: (@Sendable () -> Void)? = nil
+    ) {
+        Stage5MockDownloadProtocolRegistry.shared.register(
+            host: host,
+            behavior: behavior,
+            onStarted: onStarted,
+            onStopped: onStopped
+        )
+        addTeardownBlock {
+            Stage5MockDownloadProtocolRegistry.shared.unregister(host: host)
+        }
+    }
+
+    private static func makeGitHubAssetPayload(
+        name: String,
+        downloadURL: String,
+        size: Int64 = 196_608,
+        state: String = "uploaded"
+    ) -> [String: Any] {
+        [
+            "name": name,
+            "size": size,
+            "browser_download_url": downloadURL,
+            "state": state
+        ]
+    }
+
+    private static func makeGitHubReleasePayload(
+        tagName: String,
+        name: String? = nil,
+        body: String = "",
+        publishedAt: String? = "2027-01-01T10:00:00Z",
+        htmlURL: String? = nil,
+        draft: Bool = false,
+        prerelease: Bool = false,
+        assets: [[String: Any]] = []
+    ) -> [String: Any] {
+        var payload: [String: Any] = [
+            "tag_name": tagName,
+            "name": name ?? tagName,
+            "body": body,
+            "html_url": htmlURL ?? "https://github.com/Cart042/JMReader/releases/tag/\(tagName)",
+            "draft": draft,
+            "prerelease": prerelease,
+            "assets": assets
+        ]
+        if let publishedAt {
+            payload["published_at"] = publishedAt
+        }
+        return payload
+    }
+
+    private static func encodeJSONData(_ object: Any) throws -> Data {
+        try JSONSerialization.data(withJSONObject: object)
+    }
+
+    private static func makeValidMockIPAData(byteCount: Int = 192 * 1024) -> Data {
+        let totalCount = max(4, byteCount)
+        var bytes = [UInt8](repeating: 0x2A, count: totalCount)
+        bytes[0] = 0x50 // 'P'
+        bytes[1] = 0x4B // 'K'
+        bytes[2] = 0x03
+        bytes[3] = 0x04
+        for idx in 4..<totalCount {
+            bytes[idx] = UInt8(idx & 0xFF)
+        }
+        return Data(bytes)
+    }
+
+    func testAppVersionComparatorNormalizeAndCompareSemVerRules() {
+        // normalize strips leading v/V only when bare or followed by an ASCII digit (after optional whitespace).
+        XCTAssertEqual(JMAppVersionComparator.normalize("  v1.2.3 \n"), "1.2.3")
+        XCTAssertEqual(JMAppVersionComparator.normalize("\tV2.10.0-beta.1  "), "2.10.0-beta.1")
+        XCTAssertEqual(JMAppVersionComparator.normalize("v 1.5.0 "), "1.5.0")
+        XCTAssertEqual(JMAppVersionComparator.normalize("1.2.0"), "1.2.0")
+        XCTAssertEqual(JMAppVersionComparator.normalize("   "), "")
+        XCTAssertEqual(JMAppVersionComparator.normalize("v"), "")
+        XCTAssertEqual(JMAppVersionComparator.normalize("V"), "")
+        XCTAssertEqual(JMAppVersionComparator.normalize("  V \n"), "")
+        // Words starting with v/V not followed by a digit remain intact.
+        XCTAssertEqual(JMAppVersionComparator.normalize("version-2.0.0"), "version-2.0.0")
+        XCTAssertEqual(JMAppVersionComparator.normalize("Version-2.0.0"), "Version-2.0.0")
+        XCTAssertEqual(JMAppVersionComparator.normalize("  vnext "), "vnext")
+        XCTAssertEqual(JMAppVersionComparator.normalize("nightly"), "nightly")
+        XCTAssertEqual(JMAppVersionComparator.normalize("v1.2.0-hotfix"), "1.2.0-hotfix")
+
+        // Multi-digit numeric comparison (1.10.0 > 1.2.0).
+        XCTAssertEqual(JMAppVersionComparator.compare("1.10.0", "1.2.0"), 1)
+        XCTAssertEqual(JMAppVersionComparator.compare("1.2.0", "1.10.0"), -1)
+        XCTAssertEqual(JMAppVersionComparator.compare("v1.10.2", "V1.2.99"), 1)
+        XCTAssertEqual(JMAppVersionComparator.compare("2.0.0", "1.99.99"), 1)
+
+        // Trailing zero normalization (1.2 == 1.2.0).
+        XCTAssertEqual(JMAppVersionComparator.compare("1.2", "1.2.0"), 0)
+        XCTAssertEqual(JMAppVersionComparator.compare("1.2.0.0", "1.2"), 0)
+        XCTAssertEqual(JMAppVersionComparator.compare("v1.02.0", "V1.2"), 0)
+
+        // Prerelease vs stable precedence chain:
+        // 1.2.0 > 1.2.0-beta.2 > 1.2.0-beta.1 > 1.2.0-alpha.
+        XCTAssertEqual(JMAppVersionComparator.compare("1.2.0", "1.2.0-beta.2"), 1)
+        XCTAssertEqual(JMAppVersionComparator.compare("1.2.0-beta.2", "1.2.0"), -1)
+        XCTAssertEqual(JMAppVersionComparator.compare("1.2.0-beta.2", "1.2.0-beta.1"), 1)
+        XCTAssertEqual(JMAppVersionComparator.compare("1.2.0-beta.1", "1.2.0-beta.2"), -1)
+        XCTAssertEqual(JMAppVersionComparator.compare("1.2.0-beta.1", "1.2.0-alpha"), 1)
+        XCTAssertEqual(JMAppVersionComparator.compare("1.2.0-alpha", "1.2.0-beta.1"), -1)
+        XCTAssertEqual(JMAppVersionComparator.compare("1.2.0-beta.10", "1.2.0-beta.2"), 1)
+        XCTAssertEqual(JMAppVersionComparator.compare("1.2.0-1", "1.2.0-alpha"), -1)
+        XCTAssertEqual(JMAppVersionComparator.compare("1.2.0-beta", "1.2.0-beta.1"), -1)
+        XCTAssertEqual(JMAppVersionComparator.compare("v1.2.0-hotfix", "1.2.0"), -1)
+        XCTAssertEqual(JMAppVersionComparator.compare("1.2.0", "v1.2.0-hotfix"), 1)
+        XCTAssertEqual(JMAppVersionComparator.compare("v1.2.0-hotfix", "1.1.9"), 1)
+
+        // Non-numeric tags compare below positive SemVer releases without mis-stripping "v".
+        XCTAssertEqual(JMAppVersionComparator.compare("nightly", "1.0.0"), -1)
+        XCTAssertEqual(JMAppVersionComparator.compare("1.0.0", "nightly"), 1)
+        XCTAssertEqual(JMAppVersionComparator.compare("version-2.0.0", "1.0.0"), -1)
+
+        // Build metadata ignored (1.2.0+42 == 1.2.0).
+        XCTAssertEqual(JMAppVersionComparator.compare("1.2.0+42", "1.2.0"), 0)
+        XCTAssertEqual(JMAppVersionComparator.compare("1.2.0+build.1", "1.2.0+build.999"), 0)
+        XCTAssertEqual(JMAppVersionComparator.compare("v1.2.0-beta.1+42", "1.2.0-beta.1+99"), 0)
+
+        // JMAppRelease normalizes tagName into version when omitted.
+        let release = JMAppRelease(
+            tagName: "v1.4.2",
+            title: "JMReader v1.4.2",
+            releaseNotes: "Notes",
+            htmlURL: URL(string: "https://github.com/Cart042/JMReader/releases/tag/v1.4.2")!
+        )
+        XCTAssertEqual(release.id, "v1.4.2")
+        XCTAssertEqual(release.version, "1.4.2")
+    }
+
+    func testLiveContainerLinksInstallAndAddSourceURLContracts() throws {
+        // 1. installURL(for:) encodes GitHub IPA URL and round-trips via URLComponents.
+        let ipaURL = try XCTUnwrap(
+            URL(string: "https://github.com/Cart042/JMReader/releases/download/v1.5.0/JMReader-unsigned.ipa")
+        )
+        let installLink = try XCTUnwrap(JMLiveContainerLinks.installURL(for: ipaURL))
+        XCTAssertEqual(installLink.scheme, "livecontainer")
+        XCTAssertEqual(installLink.host, "install")
+        XCTAssertTrue(installLink.absoluteString.hasPrefix("livecontainer://install?url="))
+        let installComponents = try XCTUnwrap(URLComponents(url: installLink, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(
+            installComponents.queryItems?.first(where: { $0.name == "url" })?.value,
+            ipaURL.absoluteString
+        )
+
+        // Supports http URLs with query params, literal '+', '#', and existing '%2B' cleanly (+ -> %2B).
+        let specialIPAURL = try XCTUnwrap(
+            URL(string: "http://releases.example.com/v1.5.0+42/JMReader+unsigned%2B1.ipa?token=a+b&sig=123#frag")
+        )
+        let specialInstallLink = try XCTUnwrap(JMLiveContainerLinks.installURL(for: specialIPAURL))
+        let specialInstallComponents = try XCTUnwrap(URLComponents(url: specialInstallLink, resolvingAgainstBaseURL: false))
+        let specialInstallEncodedQuery = try XCTUnwrap(specialInstallComponents.percentEncodedQuery)
+        XCTAssertFalse(specialInstallEncodedQuery.contains("+"), "Literal '+' must be percent-encoded as %2B")
+        XCTAssertTrue(specialInstallEncodedQuery.contains("%2B"))
+        XCTAssertTrue(specialInstallEncodedQuery.contains("%252B"))
+        XCTAssertTrue(specialInstallEncodedQuery.contains("%23"))
+        XCTAssertEqual(
+            specialInstallComponents.queryItems?.first(where: { $0.name == "url" })?.value,
+            specialIPAURL.absoluteString
+        )
+
+        // Rejects non-http(s) schemes and hostless URLs.
+        XCTAssertNil(JMLiveContainerLinks.installURL(for: URL(string: "file:///tmp/JMReader-unsigned.ipa")!))
+        XCTAssertNil(JMLiveContainerLinks.installURL(for: URL(string: "javascript:alert(1)")!))
+        XCTAssertNil(JMLiveContainerLinks.installURL(for: URL(string: "ftp://example.com/JMReader-unsigned.ipa")!))
+        XCTAssertNil(JMLiveContainerLinks.installURL(for: URL(string: "livecontainer://install?url=https://a.test/x.ipa")!))
+        XCTAssertNil(JMLiveContainerLinks.installURL(for: URL(string: "https:///no-host.ipa")!))
+
+        // 2. addSourceURL encodes default JMConstants.liveContainerSourceURL and round-trips cleanly.
+        let defaultSourceLink = try XCTUnwrap(JMLiveContainerLinks.addSourceURL())
+        XCTAssertEqual(defaultSourceLink.scheme, "livecontainer")
+        XCTAssertEqual(defaultSourceLink.host, "source")
+        XCTAssertTrue(defaultSourceLink.absoluteString.hasPrefix("livecontainer://source?url="))
+        let sourceComponents = try XCTUnwrap(URLComponents(url: defaultSourceLink, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(
+            sourceComponents.queryItems?.first(where: { $0.name == "url" })?.value,
+            JMConstants.liveContainerSourceURL
+        )
+
+        // Trims surrounding whitespace and encodes '+' -> '%2B', '#', and existing '%2B' losslessly.
+        let specialSourceRaw = "https://example.com/altstore+source%2B1.json?v=1+2&ref=main#latest"
+        let customSourceLink = try XCTUnwrap(
+            JMLiveContainerLinks.addSourceURL(sourceURLString: "  \(specialSourceRaw) \n")
+        )
+        let customSourceComponents = try XCTUnwrap(URLComponents(url: customSourceLink, resolvingAgainstBaseURL: false))
+        let customSourceEncodedQuery = try XCTUnwrap(customSourceComponents.percentEncodedQuery)
+        XCTAssertFalse(customSourceEncodedQuery.contains("+"), "Literal '+' must be percent-encoded as %2B")
+        XCTAssertTrue(customSourceEncodedQuery.contains("%2B"))
+        XCTAssertTrue(customSourceEncodedQuery.contains("%252B"))
+        XCTAssertTrue(customSourceEncodedQuery.contains("%23"))
+        XCTAssertEqual(
+            customSourceComponents.queryItems?.first(where: { $0.name == "url" })?.value,
+            specialSourceRaw
+        )
+
+        // Rejects empty, malformed, hostless, and non-http(s) source URLs.
+        XCTAssertNil(JMLiveContainerLinks.addSourceURL(sourceURLString: ""))
+        XCTAssertNil(JMLiveContainerLinks.addSourceURL(sourceURLString: "   \n"))
+        XCTAssertNil(JMLiveContainerLinks.addSourceURL(sourceURLString: "not a valid url"))
+        XCTAssertNil(JMLiveContainerLinks.addSourceURL(sourceURLString: "file:///etc/hosts"))
+        XCTAssertNil(JMLiveContainerLinks.addSourceURL(sourceURLString: "javascript:alert(1)"))
+        XCTAssertNil(JMLiveContainerLinks.addSourceURL(sourceURLString: "ftp://example.com/altstore-source.json"))
+        XCTAssertNil(JMLiveContainerLinks.addSourceURL(sourceURLString: "https://"))
+    }
+
+    func testAppUpdateCheckerAssetSelectionUpToDateFallbackAndRateLimitErrors() async throws {
+        let suiteName = makeIsolatedUpdateSuiteName("checker-core")
+        let fixedDate = Date(timeIntervalSince1970: 1_770_000_000)
+        let currentVersionBox = Stage5AtomicString("1.2.0")
+
+        // Pre-serialize all JSON fixtures as Sendable Data.
+        let preferredReleaseData = try Self.encodeJSONData(
+            Self.makeGitHubReleasePayload(
+                tagName: "v1.5.0",
+                name: "JMReader v1.5.0",
+                body: "## Highlights\n- LiveContainer updates",
+                publishedAt: "2027-01-01T10:00:00Z",
+                assets: [
+                    Self.makeGitHubAssetPayload(
+                        name: "altstore-source.json",
+                        downloadURL: "https://github.com/Cart042/JMReader/releases/download/v1.5.0/altstore-source.json",
+                        size: 2048
+                    ),
+                    Self.makeGitHubAssetPayload(
+                        name: "JMReader-other.ipa",
+                        downloadURL: "https://github.com/Cart042/JMReader/releases/download/v1.5.0/JMReader-other.ipa",
+                        size: 111_111
+                    ),
+                    Self.makeGitHubAssetPayload(
+                        name: JMConstants.preferredIPAAssetName,
+                        downloadURL: "https://github.com/Cart042/JMReader/releases/download/v1.5.0/stale-upload.ipa",
+                        size: 222_222,
+                        state: "new"
+                    ),
+                    Self.makeGitHubAssetPayload(
+                        name: JMConstants.preferredIPAAssetName,
+                        downloadURL: "https://github.com/Cart042/JMReader/releases/download/v1.5.0/JMReader-unsigned.ipa",
+                        size: 333_333,
+                        state: "uploaded"
+                    )
+                ]
+            )
+        )
+
+        let fallbackAssetReleaseData = try Self.encodeJSONData(
+            Self.makeGitHubReleasePayload(
+                tagName: "v1.6.0",
+                name: "JMReader v1.6.0",
+                body: "Fallback IPA name",
+                publishedAt: "2027-01-02T12:30:00.250Z",
+                assets: [
+                    Self.makeGitHubAssetPayload(
+                        name: "checksums.txt",
+                        downloadURL: "https://github.com/Cart042/JMReader/releases/download/v1.6.0/checksums.txt",
+                        size: 512
+                    ),
+                    Self.makeGitHubAssetPayload(
+                        name: "JMReader-custom-first.ipa",
+                        downloadURL: "https://github.com/Cart042/JMReader/releases/download/v1.6.0/JMReader-custom-first.ipa",
+                        size: 444_444
+                    ),
+                    Self.makeGitHubAssetPayload(
+                        name: "JMReader-custom-second.ipa",
+                        downloadURL: "https://github.com/Cart042/JMReader/releases/download/v1.6.0/JMReader-custom-second.ipa",
+                        size: 555_555
+                    )
+                ]
+            )
+        )
+
+        let fallbackListWithDraftsData = try Self.encodeJSONData([
+            Self.makeGitHubReleasePayload(
+                tagName: "v3.0.0",
+                name: "Unpublished Draft",
+                draft: true,
+                prerelease: false,
+                assets: [
+                    Self.makeGitHubAssetPayload(
+                        name: JMConstants.preferredIPAAssetName,
+                        downloadURL: "https://github.com/Cart042/JMReader/releases/download/v3.0.0/JMReader-unsigned.ipa"
+                    )
+                ]
+            ),
+            Self.makeGitHubReleasePayload(
+                tagName: "v2.1.0-beta.1",
+                name: "Beta 1",
+                body: "Prerelease notes",
+                draft: false,
+                prerelease: true,
+                assets: [
+                    Self.makeGitHubAssetPayload(
+                        name: JMConstants.preferredIPAAssetName,
+                        downloadURL: "https://github.com/Cart042/JMReader/releases/download/v2.1.0-beta.1/JMReader-unsigned.ipa",
+                        size: 666_666
+                    )
+                ]
+            ),
+            Self.makeGitHubReleasePayload(
+                tagName: "v2.0.0",
+                name: "Older Published",
+                draft: false,
+                prerelease: false
+            )
+        ])
+
+        let onlyDraftsListData = try Self.encodeJSONData([
+            Self.makeGitHubReleasePayload(tagName: "v9.0.0", draft: true)
+        ])
+        let emptyListData = Data("[]".utf8)
+
+        let transport = Stage5MockTransport { _, _ in
+            Stage5MockResponse(statusCode: 200, data: preferredReleaseData)
+        }
+        let checker = JMAppUpdateChecker(
+            transport: transport,
+            currentVersionProvider: { currentVersionBox.get() },
+            userDefaultsSuiteName: suiteName,
+            now: { fixedDate }
+        )
+
+        // 1. Newer release picks uploaded JMReader-unsigned.ipa over earlier .ipa and non-uploaded assets.
+        let result1 = try await checker.checkForUpdates(force: true)
+        guard case let .updateAvailable(currentVer1, release1) = result1 else {
+            XCTFail("Expected .updateAvailable, got \(result1)")
+            return
+        }
+        XCTAssertEqual(currentVer1, "1.2.0")
+        XCTAssertEqual(release1.tagName, "v1.5.0")
+        XCTAssertEqual(release1.version, "1.5.0")
+        XCTAssertEqual(release1.title, "JMReader v1.5.0")
+        XCTAssertEqual(release1.releaseNotes, "## Highlights\n- LiveContainer updates")
+        XCTAssertNotNil(release1.publishedAt)
+        XCTAssertFalse(release1.isPrerelease)
+        XCTAssertEqual(release1.ipaFileName, JMConstants.preferredIPAAssetName)
+        XCTAssertEqual(
+            release1.ipaDownloadURL?.absoluteString,
+            "https://github.com/Cart042/JMReader/releases/download/v1.5.0/JMReader-unsigned.ipa"
+        )
+        XCTAssertEqual(release1.ipaSizeBytes, 333_333)
+
+        let recordedRequests1 = await transport.requests()
+        let firstReq = try XCTUnwrap(recordedRequests1.first)
+        XCTAssertEqual(firstReq.url.absoluteString, JMConstants.githubLatestReleaseURL)
+        XCTAssertEqual(firstReq.header("Accept"), "application/vnd.github+json")
+        XCTAssertEqual(firstReq.header("X-GitHub-Api-Version"), "2022-11-28")
+        XCTAssertEqual(firstReq.header("User-Agent"), "JMReader/1.2.0")
+
+        // 2. When preferred name is absent, falls back to the first .ipa asset.
+        await transport.setHandler { _, _ in
+            Stage5MockResponse(statusCode: 200, data: fallbackAssetReleaseData)
+        }
+        let result2 = try await checker.checkForUpdates(force: true)
+        guard case let .updateAvailable(_, release2) = result2 else {
+            XCTFail("Expected .updateAvailable for fallback IPA asset, got \(result2)")
+            return
+        }
+        XCTAssertEqual(release2.ipaFileName, "JMReader-custom-first.ipa")
+        XCTAssertEqual(
+            release2.ipaDownloadURL?.absoluteString,
+            "https://github.com/Cart042/JMReader/releases/download/v1.6.0/JMReader-custom-first.ipa"
+        )
+        XCTAssertEqual(release2.ipaSizeBytes, 444_444)
+        XCTAssertNotNil(release2.publishedAt)
+
+        // 3. Equal (1.6 == 1.6.0) and older (1.6.0 < 2.0.0) return .upToDate.
+        currentVersionBox.set("1.6")
+        let equalResult = try await checker.checkForUpdates(force: true)
+        guard case let .upToDate(equalCurrent, equalLatest) = equalResult else {
+            XCTFail("Expected .upToDate for equal version, got \(equalResult)")
+            return
+        }
+        XCTAssertEqual(equalCurrent, "1.6")
+        XCTAssertEqual(equalLatest?.version, "1.6.0")
+
+        currentVersionBox.set("2.0.0")
+        let olderResult = try await checker.checkForUpdates(force: true)
+        guard case let .upToDate(olderCurrent, olderLatest) = olderResult else {
+            XCTFail("Expected .upToDate for newer local version, got \(olderResult)")
+            return
+        }
+        XCTAssertEqual(olderCurrent, "2.0.0")
+        XCTAssertEqual(olderLatest?.version, "1.6.0")
+
+        // 4. 404 on /releases/latest falls back to /releases?per_page=10 picking first non-draft release.
+        currentVersionBox.set("1.2.0")
+        await transport.reset()
+        await transport.setHandler { request, _ in
+            if request.url.absoluteString == JMConstants.githubLatestReleaseURL {
+                return Stage5MockResponse(statusCode: 404, data: Data("{\"message\":\"Not Found\"}".utf8))
+            }
+            if request.url.absoluteString == JMConstants.githubReleasesListURL {
+                return Stage5MockResponse(statusCode: 200, data: fallbackListWithDraftsData)
+            }
+            XCTFail("Unexpected fallback URL: \(request.url.absoluteString)")
+            return Stage5MockResponse(statusCode: 500, data: Data())
+        }
+        let fallbackResult = try await checker.checkForUpdates(force: true)
+        guard case let .updateAvailable(fallbackCur, fallbackRelease) = fallbackResult else {
+            XCTFail("Expected .updateAvailable from fallback list, got \(fallbackResult)")
+            return
+        }
+        XCTAssertEqual(fallbackCur, "1.2.0")
+        XCTAssertEqual(fallbackRelease.tagName, "v2.1.0-beta.1")
+        XCTAssertEqual(fallbackRelease.version, "2.1.0-beta.1")
+        XCTAssertTrue(fallbackRelease.isPrerelease)
+        let fallbackRequests = await transport.requests()
+        XCTAssertEqual(
+            fallbackRequests.map(\.url.absoluteString),
+            [JMConstants.githubLatestReleaseURL, JMConstants.githubReleasesListURL]
+        )
+
+        // 5. Fallback list with only drafts or empty array returns .noReleasesFound.
+        await transport.setHandler { request, _ in
+            if request.url.absoluteString == JMConstants.githubLatestReleaseURL {
+                return Stage5MockResponse(statusCode: 404, data: Data())
+            }
+            return Stage5MockResponse(statusCode: 200, data: onlyDraftsListData)
+        }
+        let draftsOnlyResult = try await checker.checkForUpdates(force: true)
+        XCTAssertEqual(draftsOnlyResult, .noReleasesFound(currentVersion: "1.2.0"))
+
+        await transport.setHandler { request, _ in
+            if request.url.absoluteString == JMConstants.githubLatestReleaseURL {
+                return Stage5MockResponse(statusCode: 404, data: Data())
+            }
+            return Stage5MockResponse(statusCode: 200, data: emptyListData)
+        }
+        let emptyResult = try await checker.checkForUpdates(force: true)
+        XCTAssertEqual(emptyResult, .noReleasesFound(currentVersion: "1.2.0"))
+
+        // 6. HTTP 429 and 403 rate-limit variants throw .rateLimited; plain 403 throws .httpStatus(403).
+        let rateLimitResponses: [Stage5MockResponse] = [
+            Stage5MockResponse(statusCode: 429, data: Data()),
+            Stage5MockResponse(statusCode: 403, data: Data(), headers: ["X-RateLimit-Remaining": "0"]),
+            Stage5MockResponse(statusCode: 403, data: Data(), headers: ["Retry-After": "60"]),
+            Stage5MockResponse(statusCode: 403, data: Data("{\"message\":\"API rate limit exceeded\"}".utf8))
+        ]
+        for response in rateLimitResponses {
+            await transport.setHandler { _, _ in response }
+            do {
+                _ = try await checker.checkForUpdates(force: true)
+                XCTFail("Expected JMAppUpdateError.rateLimited for HTTP \(response.statusCode)")
+            } catch let error as JMAppUpdateError {
+                XCTAssertEqual(error, .rateLimited)
+            }
+        }
+
+        await transport.setHandler { _, _ in
+            Stage5MockResponse(statusCode: 403, data: Data("{\"message\":\"Forbidden\"}".utf8))
+        }
+        do {
+            _ = try await checker.checkForUpdates(force: true)
+            XCTFail("Expected JMAppUpdateError.httpStatus(403)")
+        } catch let error as JMAppUpdateError {
+            XCTAssertEqual(error, .httpStatus(403))
+        }
+    }
+
+    func testAppUpdateCheckerIgnoredVersionAndAutomaticCooldownWithBackwardClockGuard() async throws {
+        let suiteName = makeIsolatedUpdateSuiteName("checker-cooldown-ignore")
+        let t0 = Date(timeIntervalSince1970: 1_770_000_000)
+        let clock = Stage5AtomicDate(t0)
+
+        let release150Data = try Self.encodeJSONData(
+            Self.makeGitHubReleasePayload(
+                tagName: "v1.5",
+                name: "Release 1.5",
+                assets: [
+                    Self.makeGitHubAssetPayload(
+                        name: JMConstants.preferredIPAAssetName,
+                        downloadURL: "https://github.com/Cart042/JMReader/releases/download/v1.5/JMReader-unsigned.ipa"
+                    )
+                ]
+            )
+        )
+        let release160Data = try Self.encodeJSONData(
+            Self.makeGitHubReleasePayload(
+                tagName: "v1.6.0",
+                name: "Release 1.6.0",
+                assets: [
+                    Self.makeGitHubAssetPayload(
+                        name: JMConstants.preferredIPAAssetName,
+                        downloadURL: "https://github.com/Cart042/JMReader/releases/download/v1.6.0/JMReader-unsigned.ipa"
+                    )
+                ]
+            )
+        )
+
+        let transport = Stage5MockTransport { _, _ in
+            Stage5MockResponse(statusCode: 200, data: release150Data)
+        }
+        let checker = JMAppUpdateChecker(
+            transport: transport,
+            currentVersionProvider: { "1.0.0" },
+            userDefaultsSuiteName: suiteName,
+            now: { clock.get() }
+        )
+
+        // Default auto-check enabled & no prior check -> shouldPerformAutomaticCheck() == true.
+        let initialEnabled = await checker.isAutoCheckEnabled()
+        let initialLastChecked = await checker.lastCheckedAt()
+        let initialShouldCheck = await checker.shouldPerformAutomaticCheck()
+        XCTAssertTrue(initialEnabled)
+        XCTAssertNil(initialLastChecked)
+        XCTAssertTrue(initialShouldCheck)
+
+        // Disabling auto-check suppresses shouldPerformAutomaticCheck().
+        await checker.setAutoCheckEnabled(false)
+        let disabledEnabled = await checker.isAutoCheckEnabled()
+        let disabledShouldCheck = await checker.shouldPerformAutomaticCheck()
+        XCTAssertFalse(disabledEnabled)
+        XCTAssertFalse(disabledShouldCheck)
+
+        await checker.setAutoCheckEnabled(true)
+        let reenabledShouldCheck = await checker.shouldPerformAutomaticCheck()
+        XCTAssertTrue(reenabledShouldCheck)
+
+        // Ignore version v1.5.0 (normalized to "1.5.0") suppresses automatic check for v1.5 (trailing-zero equal).
+        await checker.ignoreVersion("  v1.5.0 ")
+        let persistedIgnored = await checker.ignoredVersion()
+        XCTAssertEqual(persistedIgnored, "1.5.0")
+
+        let autoSuppressedResult = try await checker.checkForUpdates(force: false)
+        guard case let .upToDate(suppressedCurrent, suppressedRelease) = autoSuppressedResult else {
+            XCTFail("Expected ignored version to suppress force:false check to .upToDate, got \(autoSuppressedResult)")
+            return
+        }
+        XCTAssertEqual(suppressedCurrent, "1.0.0")
+        XCTAssertEqual(suppressedRelease?.tagName, "v1.5")
+
+        // Manual check (force: true) still surfaces the ignored release.
+        let manualIgnoredResult = try await checker.checkForUpdates(force: true)
+        guard case let .updateAvailable(manualCurrent, manualRelease) = manualIgnoredResult else {
+            XCTFail("Expected force:true check to bypass ignored version, got \(manualIgnoredResult)")
+            return
+        }
+        XCTAssertEqual(manualCurrent, "1.0.0")
+        XCTAssertEqual(manualRelease.tagName, "v1.5")
+
+        // A newer release (v1.6.0) is NOT suppressed by ignoring 1.5.0.
+        await transport.setHandler { _, _ in
+            Stage5MockResponse(statusCode: 200, data: release160Data)
+        }
+        let newerThanIgnoredResult = try await checker.checkForUpdates(force: false)
+        guard case let .updateAvailable(_, newerRelease) = newerThanIgnoredResult else {
+            XCTFail("Expected newer v1.6.0 to surface despite ignored 1.5.0, got \(newerThanIgnoredResult)")
+            return
+        }
+        XCTAssertEqual(newerRelease.version, "1.6.0")
+
+        // Clearing ignored version restores automatic surfacing of v1.5.
+        await checker.clearIgnoredVersion()
+        let clearedIgnored = await checker.ignoredVersion()
+        XCTAssertNil(clearedIgnored)
+        await transport.setHandler { _, _ in
+            Stage5MockResponse(statusCode: 200, data: release150Data)
+        }
+        let unignoredResult = try await checker.checkForUpdates(force: false)
+        guard case let .updateAvailable(_, unignoredRelease) = unignoredResult else {
+            XCTFail("Expected .updateAvailable after clearIgnoredVersion, got \(unignoredResult)")
+            return
+        }
+        XCTAssertEqual(unignoredRelease.tagName, "v1.5")
+
+        // Verify lastCheckedAt recorded at t0 and cooldown window boundaries.
+        let lastCheckedAtValue = await checker.lastCheckedAt()
+        let recordedLastChecked = try XCTUnwrap(lastCheckedAtValue)
+        XCTAssertEqual(recordedLastChecked.timeIntervalSince1970, t0.timeIntervalSince1970, accuracy: 0.001)
+
+        // Within cooldown (6 hours and cooldown - 1s) -> false.
+        clock.set(t0.addingTimeInterval(6 * 60 * 60))
+        let midCooldownShouldCheck = await checker.shouldPerformAutomaticCheck()
+        XCTAssertFalse(midCooldownShouldCheck)
+
+        clock.set(t0.addingTimeInterval(JMConstants.updateCheckCooldown - 1))
+        let justBeforeExpiryShouldCheck = await checker.shouldPerformAutomaticCheck()
+        XCTAssertFalse(justBeforeExpiryShouldCheck)
+
+        // At cooldown boundary (elapsed == 12h) -> true.
+        clock.set(t0.addingTimeInterval(JMConstants.updateCheckCooldown))
+        let atBoundaryShouldCheck = await checker.shouldPerformAutomaticCheck()
+        XCTAssertTrue(atBoundaryShouldCheck)
+
+        // Backward-clock guard (elapsed < 0) -> true (never stuck in cooldown).
+        clock.set(t0.addingTimeInterval(-120))
+        let backwardClockShouldCheck = await checker.shouldPerformAutomaticCheck()
+        XCTAssertTrue(backwardClockShouldCheck)
+    }
+
+    func testAppUpdateCheckerDownloadIPAValidArchiveProgressInvalidMagicAndCleanup() async throws {
+        let suiteName = makeIsolatedUpdateSuiteName("checker-download-ipa")
+        let cacheDir = try makeIsolatedTempDirectory()
+        let downloadSession = makeMockDownloadSession()
+        let transport = Stage5MockTransport { _, _ in
+            Stage5MockResponse(statusCode: 200, data: Data())
+        }
+        let checker = JMAppUpdateChecker(
+            transport: transport,
+            downloadSession: downloadSession,
+            currentVersionProvider: { "1.2.0" },
+            userDefaultsSuiteName: suiteName,
+            cacheDirectoryURL: cacheDir
+        )
+
+        // 1. Missing IPA asset throws .missingIPAAsset; non-http(s) URL throws .invalidURL.
+        let missingAssetRelease = JMAppRelease(
+            tagName: "v1.5.0",
+            title: "No IPA",
+            releaseNotes: "",
+            htmlURL: URL(string: "https://github.com/Cart042/JMReader/releases/tag/v1.5.0")!,
+            ipaDownloadURL: nil
+        )
+        do {
+            _ = try await checker.downloadIPA(for: missingAssetRelease)
+            XCTFail("Expected JMAppUpdateError.missingIPAAsset")
+        } catch let error as JMAppUpdateError {
+            XCTAssertEqual(error, .missingIPAAsset)
+        }
+
+        let invalidSchemeRelease = JMAppRelease(
+            tagName: "v1.5.0",
+            title: "File IPA",
+            releaseNotes: "",
+            htmlURL: URL(string: "https://github.com/Cart042/JMReader/releases/tag/v1.5.0")!,
+            ipaDownloadURL: URL(string: "file:///tmp/JMReader-unsigned.ipa")!
+        )
+        do {
+            _ = try await checker.downloadIPA(for: invalidSchemeRelease)
+            XCTFail("Expected JMAppUpdateError.invalidURL")
+        } catch let error as JMAppUpdateError {
+            XCTAssertEqual(error, .invalidURL)
+        }
+
+        // 2. Valid PK\x03\x04 IPA download streams monotonic progress, writes atomically, and cleans stale files.
+        let validHost = "ipa-valid-\(UUID().uuidString.lowercased()).test"
+        let validIPAData = Self.makeValidMockIPAData(byteCount: 192 * 1024)
+        let chunkSize = 64 * 1024
+        let validChunks: [Data] = [
+            validIPAData.subdata(in: 0..<chunkSize),
+            validIPAData.subdata(in: chunkSize..<(chunkSize * 2)),
+            validIPAData.subdata(in: (chunkSize * 2)..<validIPAData.count)
+        ]
+        registerMockDownloadRoute(
+            host: validHost,
+            behavior: .complete(
+                statusCode: 200,
+                headers: ["Content-Length": "\(validIPAData.count)"],
+                chunks: validChunks
+            )
+        )
+
+        // Seed previous .ipa, stale .part (>5m old), and unrelated keep.txt.
+        let oldIPAURL = cacheDir.appendingPathComponent("old-release.ipa")
+        let stalePartURL = cacheDir.appendingPathComponent("stale.ipa.part")
+        let keepFileURL = cacheDir.appendingPathComponent("keep.txt")
+        try Data("old".utf8).write(to: oldIPAURL)
+        try Data("stale".utf8).write(to: stalePartURL)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-600)],
+            ofItemAtPath: stalePartURL.path
+        )
+        try Data("keep".utf8).write(to: keepFileURL)
+
+        let validRelease = JMAppRelease(
+            tagName: "v1.5.0",
+            title: "v1.5.0",
+            releaseNotes: "",
+            htmlURL: URL(string: "https://github.com/Cart042/JMReader/releases/tag/v1.5.0")!,
+            ipaDownloadURL: URL(string: "https://\(validHost)/releases/download/v1.5.0/JMReader-unsigned.ipa")!,
+            ipaFileName: JMConstants.preferredIPAAssetName,
+            ipaSizeBytes: Int64(validIPAData.count)
+        )
+        let progressRecorder = Stage5AtomicDoubleArray()
+        let downloadedURL = try await checker.downloadIPA(for: validRelease) { progress in
+            progressRecorder.append(progress)
+        }
+
+        XCTAssertEqual(downloadedURL.lastPathComponent, JMConstants.preferredIPAAssetName)
+        XCTAssertEqual(downloadedURL.deletingLastPathComponent().standardizedFileURL, cacheDir.standardizedFileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: downloadedURL.path))
+        XCTAssertEqual(try Data(contentsOf: downloadedURL), validIPAData)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldIPAURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stalePartURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: keepFileURL.path))
+
+        let postValidFiles = try FileManager.default.contentsOfDirectory(atPath: cacheDir.path)
+        XCTAssertFalse(postValidFiles.contains { $0.hasSuffix(".part") })
+
+        let progressValues = progressRecorder.snapshot()
+        XCTAssertEqual(progressValues.first, 0.0)
+        XCTAssertEqual(progressValues.last, 1.0)
+        XCTAssertGreaterThanOrEqual(progressValues.count, 4)
+        XCTAssertTrue(progressValues.contains { $0 > 0.0 && $0 < 1.0 })
+        for idx in 1..<progressValues.count {
+            XCTAssertGreaterThanOrEqual(progressValues[idx], progressValues[idx - 1])
+        }
+
+        let recordedDownloadReqs = Stage5MockDownloadProtocolRegistry.shared.recordedRequests(forHost: validHost)
+        XCTAssertEqual(recordedDownloadReqs.count, 1)
+        XCTAssertEqual(recordedDownloadReqs.first?.header("User-Agent"), "JMReader/1.2.0")
+
+        // cleanupDownloadedIPAs removes both .ipa and fresh .part files while preserving unrelated files.
+        let freshPartURL = cacheDir.appendingPathComponent("in-progress.ipa.part")
+        try Data("partial".utf8).write(to: freshPartURL)
+        await checker.cleanupDownloadedIPAs()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: downloadedURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: freshPartURL.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: keepFileURL.path))
+
+        // 3. Invalid magic (HTML error body) throws .invalidIPAArchive and removes partial .part file.
+        let invalidHost = "ipa-invalid-\(UUID().uuidString.lowercased()).test"
+        let htmlPayload = Data("<!DOCTYPE html><html><body>Not a ZIP archive</body></html>".utf8)
+        registerMockDownloadRoute(
+            host: invalidHost,
+            behavior: .complete(
+                statusCode: 200,
+                headers: ["Content-Length": "\(htmlPayload.count)"],
+                chunks: [htmlPayload]
+            )
+        )
+        let invalidRelease = JMAppRelease(
+            tagName: "v1.5.1",
+            title: "Corrupt",
+            releaseNotes: "",
+            htmlURL: URL(string: "https://github.com/Cart042/JMReader/releases/tag/v1.5.1")!,
+            ipaDownloadURL: URL(string: "https://\(invalidHost)/JMReader-unsigned.ipa")!,
+            ipaFileName: JMConstants.preferredIPAAssetName,
+            ipaSizeBytes: Int64(htmlPayload.count)
+        )
+        do {
+            _ = try await checker.downloadIPA(for: invalidRelease)
+            XCTFail("Expected JMAppUpdateError.invalidIPAArchive for non-ZIP magic")
+        } catch let error as JMAppUpdateError {
+            XCTAssertEqual(error, .invalidIPAArchive)
+        }
+        let afterInvalidFiles = try FileManager.default.contentsOfDirectory(atPath: cacheDir.path)
+        XCTAssertFalse(afterInvalidFiles.contains { $0.hasSuffix(".part") || $0.hasSuffix(".ipa") })
+
+        // Truncated < 4 byte payload also throws .invalidIPAArchive and cleans up .part.
+        let shortHost = "ipa-short-\(UUID().uuidString.lowercased()).test"
+        let shortPayload = Data([0x50, 0x4B])
+        registerMockDownloadRoute(
+            host: shortHost,
+            behavior: .complete(
+                statusCode: 200,
+                headers: ["Content-Length": "\(shortPayload.count)"],
+                chunks: [shortPayload]
+            )
+        )
+        let shortRelease = JMAppRelease(
+            tagName: "v1.5.2",
+            title: "Truncated",
+            releaseNotes: "",
+            htmlURL: URL(string: "https://github.com/Cart042/JMReader/releases/tag/v1.5.2")!,
+            ipaDownloadURL: URL(string: "https://\(shortHost)/JMReader-unsigned.ipa")!,
+            ipaFileName: JMConstants.preferredIPAAssetName
+        )
+        do {
+            _ = try await checker.downloadIPA(for: shortRelease)
+            XCTFail("Expected JMAppUpdateError.invalidIPAArchive for truncated payload")
+        } catch let error as JMAppUpdateError {
+            XCTAssertEqual(error, .invalidIPAArchive)
+        }
+        let afterShortFiles = try FileManager.default.contentsOfDirectory(atPath: cacheDir.path)
+        XCTAssertFalse(afterShortFiles.contains { $0.hasSuffix(".part") || $0.hasSuffix(".ipa") })
+
+        // 4. HTTP 429 and 404 on IPA download map to .rateLimited and .httpStatus(404).
+        let rateLimitHost = "ipa-429-\(UUID().uuidString.lowercased()).test"
+        registerMockDownloadRoute(
+            host: rateLimitHost,
+            behavior: .complete(statusCode: 429, headers: [:], chunks: [])
+        )
+        let rateLimitedRelease = JMAppRelease(
+            tagName: "v1.5.3",
+            title: "429",
+            releaseNotes: "",
+            htmlURL: URL(string: "https://github.com/Cart042/JMReader/releases/tag/v1.5.3")!,
+            ipaDownloadURL: URL(string: "https://\(rateLimitHost)/JMReader-unsigned.ipa")!
+        )
+        do {
+            _ = try await checker.downloadIPA(for: rateLimitedRelease)
+            XCTFail("Expected JMAppUpdateError.rateLimited")
+        } catch let error as JMAppUpdateError {
+            XCTAssertEqual(error, .rateLimited)
+        }
+
+        let notFoundHost = "ipa-404-\(UUID().uuidString.lowercased()).test"
+        registerMockDownloadRoute(
+            host: notFoundHost,
+            behavior: .complete(statusCode: 404, headers: [:], chunks: [])
+        )
+        let notFoundRelease = JMAppRelease(
+            tagName: "v1.5.4",
+            title: "404",
+            releaseNotes: "",
+            htmlURL: URL(string: "https://github.com/Cart042/JMReader/releases/tag/v1.5.4")!,
+            ipaDownloadURL: URL(string: "https://\(notFoundHost)/JMReader-unsigned.ipa")!
+        )
+        do {
+            _ = try await checker.downloadIPA(for: notFoundRelease)
+            XCTFail("Expected JMAppUpdateError.httpStatus(404)")
+        } catch let error as JMAppUpdateError {
+            XCTAssertEqual(error, .httpStatus(404))
+        }
+
+        // 5. Non-task-cancelled URLError(.cancelled) must surface .downloadFailed (not CancellationError).
+        let sessionCancelledHost = "ipa-cancelled-\(UUID().uuidString.lowercased()).test"
+        registerMockDownloadRoute(
+            host: sessionCancelledHost,
+            behavior: .fail(URLError(.cancelled))
+        )
+        let sessionCancelledRelease = JMAppRelease(
+            tagName: "v1.5.5",
+            title: "Session Cancelled",
+            releaseNotes: "",
+            htmlURL: URL(string: "https://github.com/Cart042/JMReader/releases/tag/v1.5.5")!,
+            ipaDownloadURL: URL(string: "https://\(sessionCancelledHost)/JMReader-unsigned.ipa")!
+        )
+        do {
+            _ = try await checker.downloadIPA(for: sessionCancelledRelease)
+            XCTFail("Expected JMAppUpdateError.downloadFailed for non-task-cancelled URLError(.cancelled)")
+        } catch let error as JMAppUpdateError {
+            if case .downloadFailed = error {
+                // Expected: session-level cancel without task cancellation surfaces an error.
+            } else {
+                XCTFail("Expected .downloadFailed, got \(error)")
+            }
+        }
+
+        // 6. sanitizedIPAFileName caps stem length <= 160 chars & strips path traversal; long-name download & overwrite succeed.
+        let longStem = String(repeating: "a", count: 220)
+        let sanitizedLongName = JMAppUpdateChecker.sanitizedIPAFileName(
+            preferredName: "../../nested/dir/\(longStem).ipa",
+            fallbackURL: URL(string: "https://example.com/fallback.ipa")!,
+            version: "1.5.6"
+        )
+        XCTAssertEqual(sanitizedLongName, "\(String(repeating: "a", count: 160)).ipa")
+        XCTAssertEqual(sanitizedLongName.count, 164)
+        XCTAssertFalse(sanitizedLongName.contains("/"))
+        XCTAssertFalse(sanitizedLongName.contains(".."))
+
+        let traversalSanitized = JMAppUpdateChecker.sanitizedIPAFileName(
+            preferredName: "..\\..\\evil/My App (1).ipa",
+            fallbackURL: URL(string: "https://example.com/fallback.ipa")!,
+            version: "1.5.6"
+        )
+        XCTAssertTrue(traversalSanitized.hasSuffix(".ipa"))
+        XCTAssertFalse(traversalSanitized.contains("/"))
+        XCTAssertFalse(traversalSanitized.contains("\\"))
+        XCTAssertFalse(traversalSanitized.contains(".."))
+
+        let longNameHost1 = "ipa-long1-\(UUID().uuidString.lowercased()).test"
+        let longNameHost2 = "ipa-long2-\(UUID().uuidString.lowercased()).test"
+        let payloadV1 = Self.makeValidMockIPAData(byteCount: 16 * 1024)
+        var payloadV2Bytes = Array(Self.makeValidMockIPAData(byteCount: 20 * 1024))
+        payloadV2Bytes[4] = 0xEE
+        let payloadV2 = Data(payloadV2Bytes)
+        registerMockDownloadRoute(
+            host: longNameHost1,
+            behavior: .complete(
+                statusCode: 200,
+                headers: ["Content-Length": "\(payloadV1.count)"],
+                chunks: [payloadV1]
+            )
+        )
+        registerMockDownloadRoute(
+            host: longNameHost2,
+            behavior: .complete(
+                statusCode: 200,
+                headers: ["Content-Length": "\(payloadV2.count)"],
+                chunks: [payloadV2]
+            )
+        )
+
+        let longNameRelease1 = JMAppRelease(
+            tagName: "v1.5.6",
+            title: "Long Name 1",
+            releaseNotes: "",
+            htmlURL: URL(string: "https://github.com/Cart042/JMReader/releases/tag/v1.5.6")!,
+            ipaDownloadURL: URL(string: "https://\(longNameHost1)/asset.ipa")!,
+            ipaFileName: "\(longStem).ipa",
+            ipaSizeBytes: Int64(payloadV1.count)
+        )
+        let longURL1 = try await checker.downloadIPA(for: longNameRelease1)
+        XCTAssertEqual(longURL1.lastPathComponent, sanitizedLongName)
+        XCTAssertEqual(try Data(contentsOf: longURL1), payloadV1)
+
+        // Second download to the same capped destination path overwrites atomically.
+        let longNameRelease2 = JMAppRelease(
+            tagName: "v1.5.7",
+            title: "Long Name 2",
+            releaseNotes: "",
+            htmlURL: URL(string: "https://github.com/Cart042/JMReader/releases/tag/v1.5.7")!,
+            ipaDownloadURL: URL(string: "https://\(longNameHost2)/asset.ipa")!,
+            ipaFileName: "\(longStem).ipa",
+            ipaSizeBytes: Int64(payloadV2.count)
+        )
+        let longURL2 = try await checker.downloadIPA(for: longNameRelease2)
+        XCTAssertEqual(longURL2, longURL1)
+        XCTAssertEqual(try Data(contentsOf: longURL2), payloadV2)
+        await checker.cleanupDownloadedIPAs()
+    }
+
+    @MainActor
+    func testAppStateAutomaticUpdateCheckRespectsToggleCooldownAndFailsSilently() async throws {
+        let suiteName = makeIsolatedUpdateSuiteName("appstate-auto")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let t0 = Date(timeIntervalSince1970: 1_770_100_000)
+        let clock = Stage5AtomicDate(t0)
+
+        let newerReleaseData = try Self.encodeJSONData(
+            Self.makeGitHubReleasePayload(
+                tagName: "v1.4.0",
+                name: "JMReader v1.4.0",
+                body: "Auto check update notes",
+                assets: [
+                    Self.makeGitHubAssetPayload(
+                        name: JMConstants.preferredIPAAssetName,
+                        downloadURL: "https://github.com/Cart042/JMReader/releases/download/v1.4.0/JMReader-unsigned.ipa"
+                    )
+                ]
+            )
+        )
+
+        let transport = Stage5MockTransport { _, _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        let checker = JMAppUpdateChecker(
+            transport: transport,
+            currentVersionProvider: { "1.0.0" },
+            userDefaultsSuiteName: suiteName,
+            now: { clock.get() }
+        )
+        let appState = AppState(userDefaults: defaults)
+
+        // 1. isAutoUpdateCheckEnabled defaults to true and stays synchronized with JMAppUpdateChecker.isAutoCheckEnabled().
+        XCTAssertTrue(appState.isAutoUpdateCheckEnabled)
+        let checkerInitialEnabled = await checker.isAutoCheckEnabled()
+        let checkerInitialShouldCheck = await checker.shouldPerformAutomaticCheck()
+        XCTAssertTrue(checkerInitialEnabled)
+        XCTAssertTrue(checkerInitialShouldCheck)
+
+        appState.isAutoUpdateCheckEnabled = false
+        XCTAssertFalse(defaults.bool(forKey: JMAppUpdateChecker.autoCheckEnabledDefaultsKey))
+        XCTAssertFalse(AppState(userDefaults: defaults).isAutoUpdateCheckEnabled)
+        let checkerSyncedDisabled = await checker.isAutoCheckEnabled()
+        let checkerSyncedShouldCheckDisabled = await checker.shouldPerformAutomaticCheck()
+        XCTAssertFalse(checkerSyncedDisabled)
+        XCTAssertFalse(checkerSyncedShouldCheckDisabled)
+
+        // Reverse direction: mutating via JMAppUpdateChecker persists for AppState(userDefaults:).
+        await checker.setAutoCheckEnabled(true)
+        XCTAssertTrue(AppState(userDefaults: defaults).isAutoUpdateCheckEnabled)
+        await checker.setAutoCheckEnabled(false)
+        XCTAssertFalse(AppState(userDefaults: defaults).isAutoUpdateCheckEnabled)
+
+        // Disabled toggle prevents any network request on automatic check.
+        await appState.checkForUpdates(manual: false, checker: checker)
+        let requestsWhileDisabled = await transport.requests()
+        XCTAssertEqual(requestsWhileDisabled.count, 0)
+        XCTAssertNil(appState.availableUpdate)
+        XCTAssertNil(appState.updateErrorMessage)
+        XCTAssertFalse(appState.isUpdateSheetPresented)
+        XCTAssertFalse(appState.isCheckingForUpdate)
+
+        // 2. Re-enabled toggle syncs back to checker and fails silently on network errors (URLError & rate limit).
+        appState.isAutoUpdateCheckEnabled = true
+        let checkerSyncedReenabled = await checker.isAutoCheckEnabled()
+        XCTAssertTrue(checkerSyncedReenabled)
+        await appState.checkForUpdates(manual: false, checker: checker)
+        let requestsAfterOffline = await transport.requests()
+        XCTAssertEqual(requestsAfterOffline.count, 1)
+        XCTAssertNil(appState.availableUpdate)
+        XCTAssertNil(appState.updateErrorMessage)
+        XCTAssertFalse(appState.isUpdateSheetPresented)
+        XCTAssertFalse(appState.isCheckingForUpdate)
+
+        await transport.setHandler { _, _ in
+            Stage5MockResponse(statusCode: 429, data: Data())
+        }
+        await appState.checkForUpdates(manual: false, checker: checker)
+        let requestsAfterRateLimit = await transport.requests()
+        XCTAssertEqual(requestsAfterRateLimit.count, 2)
+        XCTAssertNil(appState.updateErrorMessage)
+        XCTAssertFalse(appState.isUpdateSheetPresented)
+        XCTAssertFalse(appState.isCheckingForUpdate)
+
+        // 3. Successful automatic check populates availableUpdate without opening sheet, then enforces cooldown.
+        await transport.setHandler { _, _ in
+            Stage5MockResponse(statusCode: 200, data: newerReleaseData)
+        }
+        await appState.checkForUpdates(manual: false, checker: checker)
+        let requestsAfterSuccess = await transport.requests()
+        XCTAssertEqual(requestsAfterSuccess.count, 3)
+        XCTAssertEqual(appState.availableUpdate?.version, "1.4.0")
+        XCTAssertEqual(appState.latestCheckedRelease?.version, "1.4.0")
+        XCTAssertEqual(appState.updateStatusMessage, "发现新版本 v1.4.0")
+        XCTAssertNil(appState.updateErrorMessage)
+        XCTAssertFalse(appState.isUpdateSheetPresented)
+        XCTAssertFalse(appState.isCheckingForUpdate)
+
+        // Second automatic check within cooldown makes zero additional network calls.
+        clock.set(t0.addingTimeInterval(60 * 60))
+        await appState.checkForUpdates(manual: false, checker: checker)
+        let requestsWithinCooldown = await transport.requests()
+        XCTAssertEqual(requestsWithinCooldown.count, 3)
+    }
+
+    @MainActor
+    func testAppStateManualUpdateCheckLifecycleErrorOverrideAndCoalescing() async throws {
+        let suiteName = makeIsolatedUpdateSuiteName("appstate-manual")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let fixedDate = Date(timeIntervalSince1970: 1_770_200_000)
+
+        let release200Data = try Self.encodeJSONData(
+            Self.makeGitHubReleasePayload(
+                tagName: "v2.0.0",
+                name: "JMReader v2.0.0",
+                body: "Major update",
+                assets: [
+                    Self.makeGitHubAssetPayload(
+                        name: JMConstants.preferredIPAAssetName,
+                        downloadURL: "https://github.com/Cart042/JMReader/releases/download/v2.0.0/JMReader-unsigned.ipa"
+                    )
+                ]
+            )
+        )
+        let release100Data = try Self.encodeJSONData(
+            Self.makeGitHubReleasePayload(tagName: "v1.0.0", name: "Current")
+        )
+        let release220Data = try Self.encodeJSONData(
+            Self.makeGitHubReleasePayload(
+                tagName: "v2.2.0",
+                name: "JMReader v2.2.0",
+                assets: [
+                    Self.makeGitHubAssetPayload(
+                        name: JMConstants.preferredIPAAssetName,
+                        downloadURL: "https://github.com/Cart042/JMReader/releases/download/v2.2.0/JMReader-unsigned.ipa"
+                    )
+                ]
+            )
+        )
+        let release230Data = try Self.encodeJSONData(
+            Self.makeGitHubReleasePayload(
+                tagName: "v2.3.0",
+                name: "JMReader v2.3.0",
+                assets: [
+                    Self.makeGitHubAssetPayload(
+                        name: JMConstants.preferredIPAAssetName,
+                        downloadURL: "https://github.com/Cart042/JMReader/releases/download/v2.3.0/JMReader-unsigned.ipa"
+                    )
+                ]
+            )
+        )
+
+        let transport = Stage5MockTransport { _, _ in
+            Stage5MockResponse(statusCode: 200, data: release200Data)
+        }
+        let checker = JMAppUpdateChecker(
+            transport: transport,
+            currentVersionProvider: { "1.0.0" },
+            userDefaultsSuiteName: suiteName,
+            now: { fixedDate }
+        )
+        let appState = AppState(userDefaults: defaults)
+
+        // 1. Manual check succeeds -> sets availableUpdate, status message, and opens sheet (even if auto-check disabled).
+        appState.isAutoUpdateCheckEnabled = false
+        await appState.checkForUpdates(manual: true, checker: checker)
+        XCTAssertEqual(appState.availableUpdate?.version, "2.0.0")
+        XCTAssertEqual(appState.latestCheckedRelease?.version, "2.0.0")
+        XCTAssertEqual(appState.updateStatusMessage, "发现新版本 v2.0.0")
+        XCTAssertNil(appState.updateErrorMessage)
+        XCTAssertTrue(appState.isUpdateSheetPresented)
+        XCTAssertFalse(appState.isCheckingForUpdate)
+
+        // 2. Manual check surfaces clear error on failure and does not open sheet.
+        appState.isUpdateSheetPresented = false
+        await transport.setHandler { _, _ in
+            Stage5MockResponse(statusCode: 429, data: Data())
+        }
+        await appState.checkForUpdates(manual: true, checker: checker)
+        XCTAssertEqual(appState.updateErrorMessage, JMAppUpdateError.rateLimited.localizedDescription)
+        XCTAssertFalse(appState.isUpdateSheetPresented)
+        XCTAssertFalse(appState.isCheckingForUpdate)
+
+        // 3. Manual check up-to-date clears error & availableUpdate and reports up-to-date status.
+        await transport.setHandler { _, _ in
+            Stage5MockResponse(statusCode: 200, data: release100Data)
+        }
+        await appState.checkForUpdates(manual: true, checker: checker)
+        XCTAssertNil(appState.availableUpdate)
+        XCTAssertEqual(appState.latestCheckedRelease?.version, "1.0.0")
+        XCTAssertEqual(appState.updateStatusMessage, "当前已是最新版本 (v1.0.0)")
+        XCTAssertNil(appState.updateErrorMessage)
+        XCTAssertFalse(appState.isUpdateSheetPresented)
+
+        // 4. Manual check with no releases sets no-releases status.
+        await transport.setHandler { request, _ in
+            if request.url.absoluteString == JMConstants.githubLatestReleaseURL {
+                return Stage5MockResponse(statusCode: 404, data: Data())
+            }
+            return Stage5MockResponse(statusCode: 200, data: Data("[]".utf8))
+        }
+        await appState.checkForUpdates(manual: true, checker: checker)
+        XCTAssertNil(appState.availableUpdate)
+        XCTAssertNil(appState.latestCheckedRelease)
+        XCTAssertEqual(appState.updateStatusMessage, "GitHub 仓库暂无可下载的 Release（当前 v1.0.0）")
+        XCTAssertNil(appState.updateErrorMessage)
+        XCTAssertFalse(appState.isUpdateSheetPresented)
+
+        // 5. Manual check overrides an in-flight automatic check cleanly (drops stale error & opens sheet).
+        let overrideSuite = makeIsolatedUpdateSuiteName("appstate-override")
+        let overrideDefaults = try XCTUnwrap(UserDefaults(suiteName: overrideSuite))
+        let overrideAppState = AppState(userDefaults: overrideDefaults)
+        let autoStartedGate = Stage5AsyncGate()
+        let autoReleaseGate = Stage5AsyncGate()
+        let overrideCounter = Stage5AtomicCounter()
+        addTeardownBlock {
+            Task {
+                await autoStartedGate.open()
+                await autoReleaseGate.open()
+            }
+        }
+        let overrideTransport = Stage5MockTransport { _, _ in
+            let idx = overrideCounter.next()
+            if idx == 0 {
+                await autoStartedGate.open()
+                await autoReleaseGate.wait()
+                return Stage5MockResponse(statusCode: 500, data: Data())
+            }
+            return Stage5MockResponse(statusCode: 200, data: release220Data)
+        }
+        let overrideChecker = JMAppUpdateChecker(
+            transport: overrideTransport,
+            currentVersionProvider: { "1.0.0" },
+            userDefaultsSuiteName: overrideSuite,
+            now: { fixedDate }
+        )
+
+        let autoTask = Task {
+            await overrideAppState.checkForUpdates(manual: false, checker: overrideChecker)
+        }
+        await autoStartedGate.wait()
+        XCTAssertTrue(overrideAppState.isCheckingForUpdate)
+
+        await overrideAppState.checkForUpdates(manual: true, checker: overrideChecker)
+        await autoReleaseGate.open()
+        await autoTask.value
+
+        XCTAssertEqual(overrideAppState.availableUpdate?.version, "2.2.0")
+        XCTAssertEqual(overrideAppState.updateStatusMessage, "发现新版本 v2.2.0")
+        XCTAssertNil(overrideAppState.updateErrorMessage)
+        XCTAssertTrue(overrideAppState.isUpdateSheetPresented)
+        XCTAssertFalse(overrideAppState.isCheckingForUpdate)
+        XCTAssertEqual(overrideCounter.current(), 2)
+
+        // 6. Concurrent manual checks (and concurrent auto check) coalesce onto a single in-flight manual check.
+        let coalesceSuite = makeIsolatedUpdateSuiteName("appstate-coalesce")
+        let coalesceDefaults = try XCTUnwrap(UserDefaults(suiteName: coalesceSuite))
+        let coalesceAppState = AppState(userDefaults: coalesceDefaults)
+        let coalesceStartedGate = Stage5AsyncGate()
+        let coalesceReleaseGate = Stage5AsyncGate()
+        addTeardownBlock {
+            Task {
+                await coalesceStartedGate.open()
+                await coalesceReleaseGate.open()
+            }
+        }
+        let coalesceTransport = Stage5MockTransport { _, _ in
+            await coalesceStartedGate.open()
+            await coalesceReleaseGate.wait()
+            return Stage5MockResponse(statusCode: 200, data: release230Data)
+        }
+        let coalesceChecker = JMAppUpdateChecker(
+            transport: coalesceTransport,
+            currentVersionProvider: { "1.0.0" },
+            userDefaultsSuiteName: coalesceSuite,
+            now: { fixedDate }
+        )
+
+        let manual1 = Task {
+            await coalesceAppState.checkForUpdates(manual: true, checker: coalesceChecker)
+        }
+        await coalesceStartedGate.wait()
+        XCTAssertTrue(coalesceAppState.isCheckingForUpdate)
+
+        let secondaryEnteredCounter = Stage5AtomicCounter()
+        let secondaryEnteredGate = Stage5AsyncGate()
+        addTeardownBlock {
+            Task {
+                await secondaryEnteredGate.open()
+            }
+        }
+        let manual2 = Task { @MainActor in
+            if secondaryEnteredCounter.next() + 1 == 2 {
+                Task { await secondaryEnteredGate.open() }
+            }
+            await coalesceAppState.checkForUpdates(manual: true, checker: coalesceChecker)
+        }
+        let auto3 = Task { @MainActor in
+            if secondaryEnteredCounter.next() + 1 == 2 {
+                Task { await secondaryEnteredGate.open() }
+            }
+            await coalesceAppState.checkForUpdates(manual: false, checker: coalesceChecker)
+        }
+        // Because manual2, auto3, and this test all run on @MainActor, waking after secondaryEnteredGate
+        // proves both secondary callers ran synchronously up to `await existingTask.value`.
+        await secondaryEnteredGate.wait()
+        await coalesceReleaseGate.open()
+        await manual1.value
+        await manual2.value
+        await auto3.value
+
+        let coalescedRequests = await coalesceTransport.requests()
+        XCTAssertEqual(coalescedRequests.count, 1, "Concurrent manual/auto update checks must coalesce")
+        XCTAssertEqual(coalesceAppState.availableUpdate?.version, "2.3.0")
+        XCTAssertEqual(coalesceAppState.updateStatusMessage, "发现新版本 v2.3.0")
+        XCTAssertTrue(coalesceAppState.isUpdateSheetPresented)
+        XCTAssertFalse(coalesceAppState.isCheckingForUpdate)
+        XCTAssertNil(coalesceAppState.updateErrorMessage)
+    }
+
+    @MainActor
+    func testAppStateIgnoreAvailableUpdateDownloadIPAAndCancelSuppressesCancellationError() async throws {
+        let suiteName = makeIsolatedUpdateSuiteName("appstate-download-ignore")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let cacheDir = try makeIsolatedTempDirectory()
+        let downloadSession = makeMockDownloadSession()
+        let t0 = Date(timeIntervalSince1970: 1_770_300_000)
+        let clock = Stage5AtomicDate(t0)
+
+        let validHost = "appstate-ipa-valid-\(UUID().uuidString.lowercased()).test"
+        let invalidHost = "appstate-ipa-invalid-\(UUID().uuidString.lowercased()).test"
+        let holdHost = "appstate-ipa-hold-\(UUID().uuidString.lowercased()).test"
+        let holdStartedGate = Stage5AsyncGate()
+        let holdStoppedGate = Stage5AsyncGate()
+        addTeardownBlock {
+            Task {
+                await holdStartedGate.open()
+                await holdStoppedGate.open()
+            }
+        }
+
+        let validIPAData = Self.makeValidMockIPAData(byteCount: 192 * 1024)
+        let chunkSize = 64 * 1024
+        let validChunks: [Data] = [
+            validIPAData.subdata(in: 0..<chunkSize),
+            validIPAData.subdata(in: chunkSize..<(chunkSize * 2)),
+            validIPAData.subdata(in: (chunkSize * 2)..<validIPAData.count)
+        ]
+
+        registerMockDownloadRoute(
+            host: validHost,
+            behavior: .complete(
+                statusCode: 200,
+                headers: ["Content-Length": "\(validIPAData.count)"],
+                chunks: validChunks
+            )
+        )
+        let corruptBytes = Data("NOT_A_ZIP_FILE_HEADER".utf8)
+        registerMockDownloadRoute(
+            host: invalidHost,
+            behavior: .complete(
+                statusCode: 200,
+                headers: ["Content-Length": "\(corruptBytes.count)"],
+                chunks: [corruptBytes]
+            )
+        )
+        registerMockDownloadRoute(
+            host: holdHost,
+            behavior: .streamAndHold(
+                statusCode: 200,
+                headers: ["Content-Length": "\(validIPAData.count)"],
+                initialChunks: [validChunks[0]]
+            ),
+            onStarted: {
+                Task { await holdStartedGate.open() }
+            },
+            onStopped: {
+                Task { await holdStoppedGate.open() }
+            }
+        )
+
+        let release300Data = try Self.encodeJSONData(
+            Self.makeGitHubReleasePayload(
+                tagName: "v3.0.0",
+                name: "JMReader v3.0.0",
+                body: "Downloadable IPA release",
+                assets: [
+                    Self.makeGitHubAssetPayload(
+                        name: JMConstants.preferredIPAAssetName,
+                        downloadURL: "https://\(validHost)/JMReader-unsigned.ipa",
+                        size: Int64(validIPAData.count)
+                    )
+                ]
+            )
+        )
+
+        let transport = Stage5MockTransport { _, _ in
+            Stage5MockResponse(statusCode: 200, data: release300Data)
+        }
+        let checker = JMAppUpdateChecker(
+            transport: transport,
+            downloadSession: downloadSession,
+            currentVersionProvider: { "1.0.0" },
+            userDefaultsSuiteName: suiteName,
+            cacheDirectoryURL: cacheDir,
+            now: { clock.get() }
+        )
+        let appState = AppState(userDefaults: defaults)
+
+        // 1. Calling downloadAvailableUpdateIPA before any release is known reports missingIPAAsset.
+        let noReleaseResult = await appState.downloadAvailableUpdateIPA(checker: checker)
+        XCTAssertNil(noReleaseResult)
+        XCTAssertEqual(appState.updateErrorMessage, JMAppUpdateError.missingIPAAsset.localizedDescription)
+        XCTAssertFalse(appState.isDownloadingIPA)
+        XCTAssertEqual(appState.ipaDownloadCompletionCount, 0)
+
+        // 2. Manual check finds v3.0.0 and valid download updates progress, release ID, completion count & file URL.
+        await appState.checkForUpdates(manual: true, checker: checker)
+        XCTAssertEqual(appState.availableUpdate?.version, "3.0.0")
+        XCTAssertTrue(appState.isUpdateSheetPresented)
+
+        let downloadedURL = await appState.downloadAvailableUpdateIPA(checker: checker)
+        let unwrappedDownloadedURL = try XCTUnwrap(downloadedURL)
+        XCTAssertEqual(appState.downloadedIPAFileURL, unwrappedDownloadedURL)
+        XCTAssertEqual(appState.downloadedIPAReleaseId, "v3.0.0")
+        XCTAssertEqual(appState.validDownloadedIPAURL(for: "v3.0.0"), unwrappedDownloadedURL)
+        XCTAssertEqual(appState.ipaDownloadProgress, 1.0)
+        XCTAssertEqual(appState.ipaDownloadCompletionCount, 1)
+        XCTAssertFalse(appState.isDownloadingIPA)
+        XCTAssertNil(appState.updateErrorMessage)
+        XCTAssertEqual(try Data(contentsOf: unwrappedDownloadedURL), validIPAData)
+
+        // 3. Invalid IPA archive failure surfaces error and clears download progress/URL without incrementing completion count.
+        let originalRelease = try XCTUnwrap(appState.availableUpdate)
+        appState.availableUpdate = JMAppRelease(
+            tagName: "v3.0.0-invalid",
+            title: "Corrupt IPA",
+            releaseNotes: "",
+            htmlURL: originalRelease.htmlURL,
+            ipaDownloadURL: URL(string: "https://\(invalidHost)/JMReader-unsigned.ipa")!,
+            ipaFileName: JMConstants.preferredIPAAssetName,
+            ipaSizeBytes: Int64(corruptBytes.count)
+        )
+        let invalidResult = await appState.downloadAvailableUpdateIPA(checker: checker)
+        XCTAssertNil(invalidResult)
+        XCTAssertFalse(appState.isDownloadingIPA)
+        XCTAssertNil(appState.ipaDownloadProgress)
+        XCTAssertNil(appState.downloadedIPAFileURL)
+        XCTAssertNil(appState.downloadedIPAReleaseId)
+        XCTAssertEqual(appState.ipaDownloadCompletionCount, 1)
+        XCTAssertEqual(appState.updateErrorMessage, JMAppUpdateError.invalidIPAArchive.localizedDescription)
+
+        // 4. Download survives caller task cancellation (sheet dismiss), while explicit cancelIPADownload cancels & suppresses CancellationError.
+        appState.availableUpdate = JMAppRelease(
+            tagName: "v3.0.0-stream",
+            title: "Streaming IPA",
+            releaseNotes: "",
+            htmlURL: originalRelease.htmlURL,
+            ipaDownloadURL: URL(string: "https://\(holdHost)/JMReader-unsigned.ipa")!,
+            ipaFileName: JMConstants.preferredIPAAssetName,
+            ipaSizeBytes: Int64(validIPAData.count)
+        )
+        let downloadTask = Task { @MainActor in
+            await appState.downloadAvailableUpdateIPA(checker: checker)
+        }
+        await holdStartedGate.wait()
+        for _ in 0..<200 {
+            if appState.isDownloadingIPA,
+               let progress = appState.ipaDownloadProgress,
+               progress >= 0.3 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(appState.isDownloadingIPA)
+        let midProgress = try XCTUnwrap(appState.ipaDownloadProgress)
+        XCTAssertGreaterThan(midProgress, 0.25)
+        XCTAssertLessThan(midProgress, 0.5)
+        XCTAssertNil(appState.downloadedIPAFileURL)
+        let midStreamFiles = try FileManager.default.contentsOfDirectory(atPath: cacheDir.path)
+        XCTAssertTrue(midStreamFiles.contains { $0.hasSuffix(".part") })
+
+        // Cancelling the caller task (simulating sheet dismissal) must NOT abort AppState's ipaDownloadTask.
+        downloadTask.cancel()
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertTrue(appState.isDownloadingIPA, "In-flight download must survive caller task cancellation")
+        XCTAssertEqual(appState.ipaDownloadProgress, midProgress)
+        XCTAssertNil(appState.updateErrorMessage)
+        let stillStreamingFiles = try FileManager.default.contentsOfDirectory(atPath: cacheDir.path)
+        XCTAssertTrue(stillStreamingFiles.contains { $0.hasSuffix(".part") })
+
+        // Explicit cancelIPADownload() cancels the stream, deletes .part, and suppresses CancellationError.
+        appState.cancelIPADownload()
+        XCTAssertFalse(appState.isDownloadingIPA)
+        XCTAssertNil(appState.ipaDownloadProgress)
+
+        let cancelledURL = await downloadTask.value
+        await holdStoppedGate.wait()
+        await Task.yield()
+        XCTAssertNil(cancelledURL)
+        XCTAssertFalse(appState.isDownloadingIPA)
+        XCTAssertNil(appState.ipaDownloadProgress)
+        XCTAssertNil(appState.downloadedIPAFileURL)
+        XCTAssertNil(appState.downloadedIPAReleaseId)
+        XCTAssertEqual(appState.ipaDownloadCompletionCount, 1)
+        XCTAssertNil(appState.updateErrorMessage, "CancellationError must be suppressed from updateErrorMessage")
+
+        let postCancelFiles = try FileManager.default.contentsOfDirectory(atPath: cacheDir.path)
+        XCTAssertFalse(postCancelFiles.contains { $0.hasSuffix(".part") || $0.hasSuffix(".ipa") })
+
+        // 5. ignoreAvailableUpdate clears state, dismisses sheet, removes cached IPA on disk, and persists ignored version.
+        appState.availableUpdate = originalRelease
+        appState.isUpdateSheetPresented = true
+        let redownloadedResult = await appState.downloadAvailableUpdateIPA(checker: checker)
+        let redownloadedURL = try XCTUnwrap(redownloadedResult)
+        XCTAssertEqual(appState.downloadedIPAFileURL, redownloadedURL)
+        XCTAssertEqual(appState.downloadedIPAReleaseId, "v3.0.0")
+        XCTAssertEqual(appState.ipaDownloadCompletionCount, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: redownloadedURL.path))
+
+        await appState.ignoreAvailableUpdate(checker: checker)
+        XCTAssertNil(appState.availableUpdate)
+        XCTAssertNil(appState.downloadedIPAFileURL)
+        XCTAssertNil(appState.downloadedIPAReleaseId)
+        XCTAssertNil(appState.validDownloadedIPAURL(for: "v3.0.0"))
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: redownloadedURL.path),
+            "ignoreAvailableUpdate must trigger cleanupDownloadedIPAs() to delete cached IPA on disk"
+        )
+        XCTAssertFalse(appState.isUpdateSheetPresented)
+        XCTAssertFalse(appState.isDownloadingIPA)
+        XCTAssertNil(appState.ipaDownloadProgress)
+        XCTAssertNil(appState.updateErrorMessage)
+        XCTAssertEqual(appState.updateStatusMessage, "已忽略版本 v3.0.0")
+        let persistedIgnoredVersion = await checker.ignoredVersion()
+        XCTAssertEqual(persistedIgnoredVersion, "3.0.0")
+
+        // Automatic check after cooldown still suppresses ignored version, while manual check resurfaces it.
+        clock.set(t0.addingTimeInterval(JMConstants.updateCheckCooldown + 60))
+        await appState.checkForUpdates(manual: false, checker: checker)
+        XCTAssertNil(appState.availableUpdate)
+        XCTAssertFalse(appState.isUpdateSheetPresented)
+
+        await appState.checkForUpdates(manual: true, checker: checker)
+        XCTAssertEqual(appState.availableUpdate?.version, "3.0.0")
+        XCTAssertTrue(appState.isUpdateSheetPresented)
+    }
+
+    @MainActor
+    func testAppStateDownloadProgressUnknownSizeReleaseInvalidationAndNonTaskCancelledError() async throws {
+        let suiteName = makeIsolatedUpdateSuiteName("appstate-round1-fixes")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let cacheDir = try makeIsolatedTempDirectory()
+        let downloadSession = makeMockDownloadSession()
+        let fixedDate = Date(timeIntervalSince1970: 1_770_400_000)
+
+        let unknownHoldHost = "appstate-unknown-hold-\(UUID().uuidString.lowercased()).test"
+        let unknownCompleteHost = "appstate-unknown-done-\(UUID().uuidString.lowercased()).test"
+        let release320Host = "appstate-v320-\(UUID().uuidString.lowercased()).test"
+        let sessionCancelHost = "appstate-session-cancel-\(UUID().uuidString.lowercased()).test"
+
+        let unknownStartedGate = Stage5AsyncGate()
+        let unknownStoppedGate = Stage5AsyncGate()
+        addTeardownBlock {
+            Task {
+                await unknownStartedGate.open()
+                await unknownStoppedGate.open()
+            }
+        }
+
+        let validIPAData = Self.makeValidMockIPAData(byteCount: 192 * 1024)
+        let chunkSize = 64 * 1024
+        let validChunks: [Data] = [
+            validIPAData.subdata(in: 0..<chunkSize),
+            validIPAData.subdata(in: chunkSize..<(chunkSize * 2)),
+            validIPAData.subdata(in: (chunkSize * 2)..<validIPAData.count)
+        ]
+
+        // Unknown-size stream (no Content-Length header, nil ipaSizeBytes) leaves ipaDownloadProgress == nil mid-flight.
+        registerMockDownloadRoute(
+            host: unknownHoldHost,
+            behavior: .streamAndHold(statusCode: 200, headers: [:], initialChunks: [validChunks[0]]),
+            onStarted: {
+                Task { await unknownStartedGate.open() }
+            },
+            onStopped: {
+                Task { await unknownStoppedGate.open() }
+            }
+        )
+        registerMockDownloadRoute(
+            host: unknownCompleteHost,
+            behavior: .complete(statusCode: 200, headers: [:], chunks: validChunks)
+        )
+        registerMockDownloadRoute(
+            host: release320Host,
+            behavior: .complete(
+                statusCode: 200,
+                headers: ["Content-Length": "\(validIPAData.count)"],
+                chunks: validChunks
+            )
+        )
+        registerMockDownloadRoute(
+            host: sessionCancelHost,
+            behavior: .fail(URLError(.cancelled))
+        )
+
+        let release310Data = try Self.encodeJSONData(
+            Self.makeGitHubReleasePayload(
+                tagName: "v3.1.0",
+                name: "JMReader v3.1.0",
+                body: "Newer release",
+                assets: [
+                    [
+                        "name": JMConstants.preferredIPAAssetName,
+                        "browser_download_url": "https://\(unknownCompleteHost)/JMReader-unsigned.ipa",
+                        "state": "uploaded"
+                    ]
+                ]
+            )
+        )
+        let releaseUpToDateData = try Self.encodeJSONData(
+            Self.makeGitHubReleasePayload(tagName: "v1.0.0", name: "Current")
+        )
+
+        let transport = Stage5MockTransport { _, _ in
+            Stage5MockResponse(statusCode: 200, data: release310Data)
+        }
+        let checker = JMAppUpdateChecker(
+            transport: transport,
+            downloadSession: downloadSession,
+            currentVersionProvider: { "1.0.0" },
+            userDefaultsSuiteName: suiteName,
+            cacheDirectoryURL: cacheDir,
+            now: { fixedDate }
+        )
+        let appState = AppState(userDefaults: defaults)
+
+        // 1. Unknown-size download keeps ipaDownloadProgress == nil (indeterminate spinner reachable),
+        //    and checkForUpdates resolving a newer release cancels the stale in-flight download.
+        let release300Unknown = JMAppRelease(
+            tagName: "v3.0.0",
+            title: "JMReader v3.0.0",
+            releaseNotes: "",
+            htmlURL: URL(string: "https://github.com/Cart042/JMReader/releases/tag/v3.0.0")!,
+            ipaDownloadURL: URL(string: "https://\(unknownHoldHost)/JMReader-unsigned.ipa")!,
+            ipaFileName: JMConstants.preferredIPAAssetName,
+            ipaSizeBytes: nil
+        )
+        appState.availableUpdate = release300Unknown
+
+        let staleDownloadTask = Task { @MainActor in
+            await appState.downloadAvailableUpdateIPA(checker: checker)
+        }
+        await unknownStartedGate.wait()
+        await Task.yield()
+        XCTAssertTrue(appState.isDownloadingIPA)
+        XCTAssertNil(appState.ipaDownloadProgress, "Unknown-size download must keep ipaDownloadProgress nil until completion")
+
+        await appState.checkForUpdates(manual: true, checker: checker)
+        let staleDownloadResult = await staleDownloadTask.value
+        await unknownStoppedGate.wait()
+        XCTAssertNil(staleDownloadResult)
+        XCTAssertFalse(appState.isDownloadingIPA)
+        XCTAssertNil(appState.downloadedIPAFileURL)
+        XCTAssertNil(appState.downloadedIPAReleaseId)
+        XCTAssertEqual(appState.availableUpdate?.id, "v3.1.0")
+        XCTAssertEqual(appState.ipaDownloadCompletionCount, 0)
+
+        // 2. Completing an unknown-size download for v3.1.0 sets progress to 1.0, commits downloadedIPAReleaseId, and validates release match.
+        let result310 = await appState.downloadAvailableUpdateIPA(checker: checker)
+        let url310 = try XCTUnwrap(result310)
+        XCTAssertEqual(appState.ipaDownloadProgress, 1.0)
+        XCTAssertEqual(appState.downloadedIPAFileURL, url310)
+        XCTAssertEqual(appState.downloadedIPAReleaseId, "v3.1.0")
+        XCTAssertEqual(appState.ipaDownloadCompletionCount, 1)
+        XCTAssertEqual(appState.validDownloadedIPAURL(for: "v3.1.0"), url310)
+        XCTAssertNil(appState.validDownloadedIPAURL(for: "v3.0.0"))
+
+        // 3. Disk eviction invalidates validDownloadedIPAURL(for:), and invalidateDownloadedIPA() clears state.
+        try FileManager.default.removeItem(at: url310)
+        XCTAssertNil(appState.validDownloadedIPAURL(for: "v3.1.0"))
+        appState.invalidateDownloadedIPA()
+        XCTAssertNil(appState.downloadedIPAFileURL)
+        XCTAssertNil(appState.downloadedIPAReleaseId)
+
+        // 4. Reassigning availableUpdate to a different release ID invalidates cached IPA via didSet.
+        let redownloadResult310 = await appState.downloadAvailableUpdateIPA(checker: checker)
+        let redownloaded310 = try XCTUnwrap(redownloadResult310)
+        XCTAssertEqual(appState.validDownloadedIPAURL(for: "v3.1.0"), redownloaded310)
+        XCTAssertEqual(appState.ipaDownloadCompletionCount, 2)
+
+        let release320 = JMAppRelease(
+            tagName: "v3.2.0",
+            title: "JMReader v3.2.0",
+            releaseNotes: "",
+            htmlURL: URL(string: "https://github.com/Cart042/JMReader/releases/tag/v3.2.0")!,
+            ipaDownloadURL: URL(string: "https://\(release320Host)/JMReader-unsigned.ipa")!,
+            ipaFileName: JMConstants.preferredIPAAssetName,
+            ipaSizeBytes: Int64(validIPAData.count)
+        )
+        appState.availableUpdate = release320
+        XCTAssertNil(appState.downloadedIPAFileURL)
+        XCTAssertNil(appState.downloadedIPAReleaseId)
+        XCTAssertNil(appState.validDownloadedIPAURL(for: "v3.1.0"))
+
+        // 5. checkForUpdates resolving .upToDate invalidates cached IPA for v3.2.0.
+        let result320 = await appState.downloadAvailableUpdateIPA(checker: checker)
+        let url320 = try XCTUnwrap(result320)
+        XCTAssertEqual(appState.validDownloadedIPAURL(for: "v3.2.0"), url320)
+        XCTAssertEqual(appState.ipaDownloadCompletionCount, 3)
+
+        await transport.setHandler { _, _ in
+            Stage5MockResponse(statusCode: 200, data: releaseUpToDateData)
+        }
+        await appState.checkForUpdates(manual: true, checker: checker)
+        XCTAssertNil(appState.availableUpdate)
+        XCTAssertNil(appState.downloadedIPAFileURL)
+        XCTAssertNil(appState.downloadedIPAReleaseId)
+        XCTAssertNil(appState.validDownloadedIPAURL(for: "v3.2.0"))
+
+        // 6. Non-task-cancelled URLError(.cancelled) surfaces updateErrorMessage rather than being swallowed.
+        appState.availableUpdate = JMAppRelease(
+            tagName: "v3.2.1",
+            title: "Session Cancelled IPA",
+            releaseNotes: "",
+            htmlURL: URL(string: "https://github.com/Cart042/JMReader/releases/tag/v3.2.1")!,
+            ipaDownloadURL: URL(string: "https://\(sessionCancelHost)/JMReader-unsigned.ipa")!,
+            ipaFileName: JMConstants.preferredIPAAssetName
+        )
+        let sessionCancelResult = await appState.downloadAvailableUpdateIPA(checker: checker)
+        XCTAssertNil(sessionCancelResult)
+        XCTAssertFalse(appState.isDownloadingIPA)
+        XCTAssertNil(appState.ipaDownloadProgress)
+        XCTAssertNotNil(appState.updateErrorMessage, "Non-task-cancelled URLError(.cancelled) must surface error")
+        XCTAssertEqual(appState.ipaDownloadCompletionCount, 3)
+        await checker.cleanupDownloadedIPAs()
+    }
 }
 
 // MARK: - Thread-Safe Counter Helper
@@ -3565,6 +5239,202 @@ private actor Stage5AsyncGate {
         waiters.removeAll()
         for continuation in pending {
             continuation.resume()
+        }
+    }
+}
+
+private final class Stage5AtomicDate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Date
+
+    init(_ initial: Date) {
+        self.value = initial
+    }
+
+    func get() -> Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: Date) {
+        lock.lock()
+        defer { lock.unlock() }
+        value = newValue
+    }
+}
+
+private final class Stage5AtomicDoubleArray: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Double] = []
+
+    func append(_ value: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        values.append(value)
+    }
+
+    func snapshot() -> [Double] {
+        lock.lock()
+        defer { lock.unlock() }
+        return values
+    }
+}
+
+// MARK: - Swift 6 Concurrency-Safe Mock Download URLProtocol
+
+private enum Stage5MockDownloadBehavior: Sendable {
+    case complete(statusCode: Int, headers: [String: String], chunks: [Data])
+    case streamAndHold(statusCode: Int, headers: [String: String], initialChunks: [Data])
+    case fail(URLError)
+}
+
+private struct Stage5MockDownloadRoute: Sendable {
+    let behavior: Stage5MockDownloadBehavior
+    let onStarted: (@Sendable () -> Void)?
+    let onStopped: (@Sendable () -> Void)?
+}
+
+private final class Stage5MockDownloadProtocolRegistry: @unchecked Sendable {
+    static let shared = Stage5MockDownloadProtocolRegistry()
+
+    private let lock = NSLock()
+    private var routesByHost: [String: Stage5MockDownloadRoute] = [:]
+    private var requestsByHost: [String: [Stage5RecordedRequest]] = [:]
+
+    func register(
+        host: String,
+        behavior: Stage5MockDownloadBehavior,
+        onStarted: (@Sendable () -> Void)? = nil,
+        onStopped: (@Sendable () -> Void)? = nil
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        routesByHost[host] = Stage5MockDownloadRoute(
+            behavior: behavior,
+            onStarted: onStarted,
+            onStopped: onStopped
+        )
+    }
+
+    func unregister(host: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        routesByHost.removeValue(forKey: host)
+        requestsByHost.removeValue(forKey: host)
+    }
+
+    func hasRoute(forHost host: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return routesByHost[host] != nil
+    }
+
+    func route(forHost host: String) -> Stage5MockDownloadRoute? {
+        lock.lock()
+        defer { lock.unlock() }
+        return routesByHost[host]
+    }
+
+    func recordRequest(_ request: URLRequest, forHost host: String) {
+        guard let url = request.url else { return }
+        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        var queryMap: [String: String] = [:]
+        for item in components?.queryItems ?? [] {
+            queryMap[item.name] = item.value ?? ""
+        }
+        let bodyString = request.httpBody.map { String(decoding: $0, as: UTF8.self) } ?? ""
+        let snapshot = Stage5RecordedRequest(
+            url: url,
+            path: url.path,
+            method: request.httpMethod ?? "GET",
+            headers: request.allHTTPHeaderFields ?? [:],
+            queryItems: queryMap,
+            bodyString: bodyString
+        )
+        lock.lock()
+        defer { lock.unlock() }
+        requestsByHost[host, default: []].append(snapshot)
+    }
+
+    func recordedRequests(forHost host: String) -> [Stage5RecordedRequest] {
+        lock.lock()
+        defer { lock.unlock() }
+        return requestsByHost[host] ?? []
+    }
+
+    func notifyStopped(forHost host: String) {
+        let callback: (@Sendable () -> Void)?
+        lock.lock()
+        callback = routesByHost[host]?.onStopped
+        lock.unlock()
+        callback?()
+    }
+}
+
+private final class Stage5MockDownloadURLProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard let host = request.url?.host else { return false }
+        return Stage5MockDownloadProtocolRegistry.shared.hasRoute(forHost: host)
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url,
+              let host = url.host,
+              let route = Stage5MockDownloadProtocolRegistry.shared.route(forHost: host) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+
+        Stage5MockDownloadProtocolRegistry.shared.recordRequest(request, forHost: host)
+
+        switch route.behavior {
+        case let .complete(statusCode, headers, chunks):
+            guard let response = HTTPURLResponse(
+                url: url,
+                statusCode: statusCode,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers.isEmpty ? nil : headers
+            ) else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            for chunk in chunks where !chunk.isEmpty {
+                client?.urlProtocol(self, didLoad: chunk)
+            }
+            client?.urlProtocolDidFinishLoading(self)
+            route.onStarted?()
+
+        case let .streamAndHold(statusCode, headers, initialChunks):
+            guard let response = HTTPURLResponse(
+                url: url,
+                statusCode: statusCode,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers.isEmpty ? nil : headers
+            ) else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            for chunk in initialChunks where !chunk.isEmpty {
+                client?.urlProtocol(self, didLoad: chunk)
+            }
+            route.onStarted?()
+
+        case let .fail(error):
+            client?.urlProtocol(self, didFailWithError: error)
+            route.onStarted?()
+        }
+    }
+
+    override func stopLoading() {
+        if let host = request.url?.host {
+            Stage5MockDownloadProtocolRegistry.shared.notifyStopped(forHost: host)
         }
     }
 }
