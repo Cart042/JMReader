@@ -1,7 +1,10 @@
 import SwiftUI
+import UIKit
 
-/// Application settings covering privacy lock, download concurrency, API/CDN routing, and online cache cleanup.
+/// Application settings covering privacy lock, download concurrency, API/CDN routing, online cache cleanup, and LiveContainer updates.
 public struct SettingsView: View {
+    @Environment(\.openURL) private var openURL
+
     private let appState: AppState
     private let appLockManager: AppLockManager
     private let downloadConcurrency: Int
@@ -65,6 +68,8 @@ public struct SettingsView: View {
     @State private var diskCacheLimitMutationGeneration: UInt64 = 0
     @State private var wifiOnlyUpdateTask: Task<Void, Never>? = nil
     @State private var diskCacheLimitUpdateTask: Task<Void, Never>? = nil
+    @State private var sourceFeedbackMessage: String? = nil
+    @State private var sourceFeedbackTask: Task<Void, Never>? = nil
 
     public init(
         appState: AppState,
@@ -179,6 +184,34 @@ public struct SettingsView: View {
         )
     }
 
+    private var currentShortVersion: String {
+        JMAppUpdateChecker.bundleShortVersion()
+    }
+
+    private var currentBuildVersion: String {
+        JMAppUpdateChecker.bundleBuildVersion()
+    }
+
+    private var isUpdateCheckedUpToDate: Bool {
+        guard appState.availableUpdate == nil else { return false }
+        if let latest = appState.latestCheckedRelease {
+            return JMAppVersionComparator.compare(latest.version, currentShortVersion) <= 0
+        }
+        return appState.updateStatusMessage?.contains("最新") == true
+    }
+
+    private var updateSheetPresentedBinding: Binding<Bool> {
+        Binding(
+            get: {
+                guard appState.isUpdateSheetPresented else { return false }
+                return showsNavigationTitle || (appState.selectedRootTab == .settings && appState.navigationPath.isEmpty)
+            },
+            set: { newValue in
+                appState.isUpdateSheetPresented = newValue
+            }
+        )
+    }
+
     public var body: some View {
         settingsFormWithNavigationTitle
             .tint(JMDesignTokens.accent)
@@ -188,6 +221,8 @@ public struct SettingsView: View {
             .onDisappear {
                 metadataRefreshTask?.cancel()
                 metadataRefreshTask = nil
+                sourceFeedbackTask?.cancel()
+                sourceFeedbackTask = nil
             }
             .refreshable {
                 metadataRefreshTask?.cancel()
@@ -200,6 +235,8 @@ public struct SettingsView: View {
                 } else if !showsNavigationTitle {
                     metadataRefreshTask?.cancel()
                     metadataRefreshTask = nil
+                    sourceFeedbackTask?.cancel()
+                    sourceFeedbackTask = nil
                 }
             }
             .onChange(of: downloadConcurrency) { _, newValue in
@@ -221,6 +258,14 @@ public struct SettingsView: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
+            .sheet(isPresented: updateSheetPresentedBinding) {
+                JMAppUpdateSheet(
+                    appState: appState,
+                    currentShortVersion: currentShortVersion,
+                    currentBuildVersion: currentBuildVersion
+                )
+                .preferredColorScheme(appState.appearanceMode.preferredColorScheme)
+            }
     }
 
     @ViewBuilder
@@ -232,6 +277,7 @@ public struct SettingsView: View {
             offlineAndSharingSection
             networkRoutingSection
             onlineCacheSection
+            appUpdateSection
         }
 
         if showsNavigationTitle {
@@ -1039,7 +1085,247 @@ public struct SettingsView: View {
         }
     }
 
+    // MARK: - 5. 应用更新（LiveContainer）
+
+    private var appUpdateSection: some View {
+        Section {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle")
+                    .foregroundStyle(JMDesignTokens.accent)
+                    .frame(width: 22)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("当前版本")
+                        .lineLimit(1)
+                    Text("v\(currentShortVersion) (\(currentBuildVersion))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                if appState.availableUpdate != nil {
+                    Text("发现新版本")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(JMDesignTokens.accent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(JMDesignTokens.accent.opacity(0.14), in: Capsule())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                } else if isUpdateCheckedUpToDate {
+                    Text("最新")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.green.opacity(0.14), in: Capsule())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+
+            if let release = appState.availableUpdate {
+                Button {
+                    appState.isUpdateSheetPresented = true
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "sparkles")
+                            .foregroundStyle(.white)
+                            .frame(width: 22)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("查看新版本 v\(release.version) 并更新")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            if let sizeBytes = release.ipaSizeBytes, sizeBytes > 0 {
+                                Text("IPA 安装包 · \(Self.formattedBytes(sizeBytes))")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.white.opacity(0.88))
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        Spacer(minLength: 8)
+
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.white.opacity(0.9))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .background(
+                        JMDesignTokens.accent,
+                        in: RoundedRectangle(cornerRadius: JMDesignTokens.cardCornerRadius, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+                .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+            }
+
+            Toggle(isOn: Bindable(appState).isAutoUpdateCheckEnabled) {
+                HStack(spacing: 10) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .foregroundStyle(JMDesignTokens.accent)
+                        .frame(width: 22)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("启动自动检查 GitHub 更新")
+                        Text("冷启动时按 12 小时冷却静默检查新版本")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Button {
+                Task {
+                    await appState.checkForUpdates(manual: true)
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.down.app")
+                        .frame(width: 22)
+                    Text(appState.isCheckingForUpdate ? "正在检查 GitHub 更新..." : "立即检查 GitHub 更新")
+                    Spacer()
+                    if appState.isCheckingForUpdate {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+            }
+            .disabled(appState.isCheckingForUpdate)
+
+            if let errorMessage = appState.updateErrorMessage, !errorMessage.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(JMDesignTokens.accent)
+                        .padding(.top, 2)
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(JMDesignTokens.accent)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else if let statusMessage = appState.updateStatusMessage, !statusMessage.isEmpty {
+                Text(statusMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    Image(systemName: "shippingbox")
+                        .foregroundStyle(JMDesignTokens.accent)
+                        .frame(width: 22)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("LiveContainer 内置软件源")
+                            .lineLimit(1)
+                        Text(JMConstants.liveContainerSourceURL)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                JMFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                    Button {
+                        openLiveContainerAddSource()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "plus.square.on.square")
+                                .font(.caption.weight(.semibold))
+                            Text("添加到 LiveContainer")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            JMDesignTokens.accent,
+                            in: RoundedRectangle(cornerRadius: JMDesignTokens.chipCornerRadius, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.borderless)
+
+                    Button {
+                        copyLiveContainerSourceURL()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "doc.on.doc")
+                                .font(.caption.weight(.semibold))
+                            Text("复制源链接")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(JMDesignTokens.accent)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            JMDesignTokens.accent.opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: JMDesignTokens.chipCornerRadius, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.borderless)
+                }
+
+                Text("单应用模式或 LiveContainer2 若未响应一键添加，请点「复制源链接」后在 LiveContainer 软件源中手动粘贴。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let sourceFeedbackMessage, !sourceFeedbackMessage.isEmpty {
+                    Text(sourceFeedbackMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.vertical, 2)
+        } header: {
+            Text("应用更新（LiveContainer）")
+        } footer: {
+            Text("iOS 原生应用无法原地自替换二进制；通过 LiveContainer 软件源或应用内下载 IPA 分享到 LiveContainer 覆盖更新，不占用 SideStore 3 应用名额且保留全部本地数据。")
+        }
+    }
+
     // MARK: - Actions & Helpers
+
+    private func openLiveContainerAddSource() {
+        guard let url = JMLiveContainerLinks.addSourceURL() else {
+            showTemporarySourceFeedback("软件源链接无效")
+            return
+        }
+        openURL(url) { accepted in
+            if !accepted {
+                showTemporarySourceFeedback("未能唤起 LiveContainer，请点击「复制源链接」后在 LiveContainer 软件源中手动粘贴添加。")
+            }
+        }
+    }
+
+    private func copyLiveContainerSourceURL() {
+        UIPasteboard.general.string = JMConstants.liveContainerSourceURL
+        JMHaptics.success()
+        showTemporarySourceFeedback("已复制 LiveContainer 软件源链接")
+    }
+
+    private func showTemporarySourceFeedback(_ message: String) {
+        sourceFeedbackTask?.cancel()
+        sourceFeedbackMessage = message
+        sourceFeedbackTask = Task {
+            try? await Task.sleep(for: .seconds(2.8))
+            guard !Task.isCancelled else { return }
+            sourceFeedbackMessage = nil
+            sourceFeedbackTask = nil
+        }
+    }
 
     private func scheduleMetadataRefresh() {
         guard isVisibleInHierarchy else { return }
@@ -1447,4 +1733,651 @@ public struct SettingsView: View {
         }
         return total
     }
+}
+
+// MARK: - LiveContainer App Update Sheet
+
+private struct JMShareableIPAFile: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct JMAppUpdateSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+
+    let appState: AppState
+    let currentShortVersion: String
+    let currentBuildVersion: String
+
+    @State private var shareFileItem: JMShareableIPAFile? = nil
+    @State private var directInstallFeedbackMessage: String? = nil
+    @State private var directInstallFeedbackTask: Task<Void, Never>? = nil
+    @State private var actionFeedbackMessage: String? = nil
+    @State private var actionFeedbackTask: Task<Void, Never>? = nil
+    @State private var isSheetVisible: Bool = false
+
+    private var displayedRelease: JMAppRelease? {
+        appState.availableUpdate ?? appState.latestCheckedRelease
+    }
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let release = displayedRelease {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            versionSummaryCard(for: release)
+                            releaseNotesCard(for: release)
+                            primaryDownloadActionCard(for: release)
+                            directInstallActionCard(for: release)
+                            additionalActionsCard(for: release)
+                        }
+                        .padding(16)
+                    }
+                    .background(JMDesignTokens.surface)
+                } else {
+                    VStack(spacing: 12) {
+                        Image(systemName: "checkmark.circle")
+                            .font(.system(size: 38, weight: .semibold))
+                            .foregroundStyle(JMDesignTokens.accent)
+                        Text("暂无可用更新信息")
+                            .font(.headline)
+                        Text("请返回设置页面重新检查 GitHub Release。")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(JMDesignTokens.surface)
+                }
+            }
+            .navigationTitle(appState.availableUpdate != nil ? "发现新版本" : "版本详情")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .tint(JMDesignTokens.accent)
+        .onAppear {
+            isSheetVisible = true
+        }
+        .onDisappear {
+            isSheetVisible = false
+            directInstallFeedbackTask?.cancel()
+            directInstallFeedbackTask = nil
+            actionFeedbackTask?.cancel()
+            actionFeedbackTask = nil
+        }
+        .onChange(of: appState.ipaDownloadCompletionCount) { _, _ in
+            guard isSheetVisible,
+                  shareFileItem == nil,
+                  let release = displayedRelease,
+                  let verifiedURL = appState.validDownloadedIPAURL(for: release.id) else {
+                return
+            }
+            shareFileItem = JMShareableIPAFile(url: verifiedURL)
+        }
+        .sheet(item: $shareFileItem) { item in
+            JMIPAFileShareSheet(fileURL: item.url)
+                .ignoresSafeArea()
+        }
+    }
+
+    private func versionSummaryCard(for release: JMAppRelease) -> some View {
+        let trimmedTitle = release.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let showsDistinctTitle = !trimmedTitle.isEmpty
+            && trimmedTitle != release.tagName
+            && trimmedTitle != "v\(release.version)"
+            && trimmedTitle != release.version
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("v\(currentShortVersion)")
+                    .font(.subheadline.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                Image(systemName: "arrow.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+
+                Text("v\(release.version)")
+                    .font(.title3.monospacedDigit().weight(.bold))
+                    .foregroundStyle(JMDesignTokens.accent)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+
+                if release.isPrerelease {
+                    Text("预发布")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                Spacer(minLength: 4)
+            }
+
+            if showsDistinctTitle {
+                Text(trimmedTitle)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            JMFlowLayout(horizontalSpacing: 8, verticalSpacing: 6) {
+                metadataChip(
+                    icon: "tag",
+                    text: "当前 Build \(currentBuildVersion)"
+                )
+
+                if let publishedAt = release.publishedAt {
+                    metadataChip(
+                        icon: "calendar",
+                        text: "发布于 \(Self.formattedReleaseDate(publishedAt))"
+                    )
+                }
+
+                if let sizeBytes = release.ipaSizeBytes, sizeBytes > 0 {
+                    metadataChip(
+                        icon: "doc.zipper",
+                        text: "IPA · \(Self.formattedBytes(sizeBytes))"
+                    )
+                } else if let fileName = release.ipaFileName, !fileName.isEmpty {
+                    metadataChip(
+                        icon: "doc.zipper",
+                        text: fileName
+                    )
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            JMDesignTokens.cardBackground,
+            in: RoundedRectangle(cornerRadius: JMDesignTokens.cardCornerRadius, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: JMDesignTokens.cardCornerRadius, style: .continuous)
+                .strokeBorder(JMDesignTokens.hairlineColor, lineWidth: JMDesignTokens.hairlineWidth)
+        }
+    }
+
+    private func metadataChip(icon: String, text: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(text)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(
+            JMDesignTokens.secondarySurface,
+            in: RoundedRectangle(cornerRadius: JMDesignTokens.chipCornerRadius, style: .continuous)
+        )
+    }
+
+    private func releaseNotesCard(for release: JMAppRelease) -> some View {
+        let normalizedNotes = release.releaseNotes
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "doc.plaintext")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(JMDesignTokens.accent)
+                Text("更新说明")
+                    .font(.subheadline.weight(.semibold))
+            }
+
+            if normalizedNotes.isEmpty {
+                Text("暂无更新日志，可点击下方「在浏览器打开 Release」查看详情。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ScrollView {
+                    Text(normalizedNotes)
+                        .font(.footnote)
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(minHeight: 60, maxHeight: 200)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            JMDesignTokens.cardBackground,
+            in: RoundedRectangle(cornerRadius: JMDesignTokens.cardCornerRadius, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: JMDesignTokens.cardCornerRadius, style: .continuous)
+                .strokeBorder(JMDesignTokens.hairlineColor, lineWidth: JMDesignTokens.hairlineWidth)
+        }
+    }
+
+    private func primaryDownloadActionCard(for release: JMAppRelease) -> some View {
+        let hasValidDownloadedIPA = appState.validDownloadedIPAURL(for: release.id) != nil
+
+        return VStack(alignment: .leading, spacing: 10) {
+            if appState.isDownloadingIPA {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let progress = appState.ipaDownloadProgress {
+                        let clamped = min(max(progress, 0.0), 1.0)
+                        HStack(spacing: 8) {
+                            Text("正在下载 IPA 安装包...")
+                                .font(.subheadline.weight(.medium))
+                                .lineLimit(1)
+                            Spacer(minLength: 8)
+                            Text("\(Int((clamped * 100).rounded()))%")
+                                .font(.subheadline.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(JMDesignTokens.accent)
+                        }
+
+                        ProgressView(value: clamped, total: 1.0)
+                            .tint(JMDesignTokens.accent)
+                    } else {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("正在下载 IPA 安装包...")
+                                .font(.subheadline.weight(.medium))
+                        }
+                    }
+
+                    Button(role: .destructive) {
+                        appState.cancelIPADownload()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "xmark.circle")
+                            Text("取消下载")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(
+                            Color.red.opacity(0.10),
+                            in: RoundedRectangle(cornerRadius: JMDesignTokens.cardCornerRadius, style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else if hasValidDownloadedIPA {
+                Button {
+                    if let verifiedURL = appState.validDownloadedIPAURL(for: release.id) {
+                        shareFileItem = JMShareableIPAFile(url: verifiedURL)
+                    } else {
+                        appState.invalidateDownloadedIPA()
+                        startIPADownload()
+                    }
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.subheadline.weight(.semibold))
+                        Text("分享已下载 IPA 到 LiveContainer（推荐）")
+                            .font(.subheadline.weight(.semibold))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .padding(.horizontal, 12)
+                    .background(
+                        JMDesignTokens.accent,
+                        in: RoundedRectangle(cornerRadius: JMDesignTokens.cardCornerRadius, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    startIPADownload()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                        Text("重新下载 IPA 安装包")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(JMDesignTokens.accent)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(.plain)
+                .disabled(release.ipaDownloadURL == nil)
+            } else {
+                Button {
+                    startIPADownload()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                        Text("应用内下载 IPA 并分享到 LiveContainer（推荐）")
+                            .font(.subheadline.weight(.semibold))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .padding(.horizontal, 12)
+                    .background(
+                        release.ipaDownloadURL == nil ? Color.secondary.opacity(0.45) : JMDesignTokens.accent,
+                        in: RoundedRectangle(cornerRadius: JMDesignTokens.cardCornerRadius, style: .continuous)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(release.ipaDownloadURL == nil)
+            }
+
+            if let errorMessage = appState.updateErrorMessage, !errorMessage.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(JMDesignTokens.accent)
+                        .padding(.top, 2)
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(JMDesignTokens.accent)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Text(
+                release.ipaDownloadURL == nil
+                    ? "该 Release 暂未附带 .ipa 安装包，可通过下方浏览器链接查看或等待构建完成。"
+                    : "下载完成后会弹出系统分享面板，选择 LiveContainer 即可原地覆盖更新（单应用与多任务模式均适用），保留全部本地数据且不占用 SideStore 应用名额。"
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            JMDesignTokens.cardBackground,
+            in: RoundedRectangle(cornerRadius: JMDesignTokens.cardCornerRadius, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: JMDesignTokens.cardCornerRadius, style: .continuous)
+                .strokeBorder(JMDesignTokens.hairlineColor, lineWidth: JMDesignTokens.hairlineWidth)
+        }
+    }
+
+    private func directInstallActionCard(for release: JMAppRelease) -> some View {
+        let installURL = release.ipaDownloadURL.flatMap { JMLiveContainerLinks.installURL(for: $0) }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                guard let installURL else { return }
+                directInstallFeedbackTask?.cancel()
+                directInstallFeedbackTask = nil
+                directInstallFeedbackMessage = nil
+                openURL(installURL) { accepted in
+                    if !accepted, isSheetVisible {
+                        showTemporaryDirectInstallFeedback("未能唤起 LiveContainer，请使用上方「应用内下载 IPA 并分享」导入。")
+                    }
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "arrow.up.forward.app")
+                        .font(.subheadline.weight(.semibold))
+                    Text("一键唤起 LiveContainer 拉取更新")
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
+                .foregroundStyle(installURL == nil ? Color.secondary : JMDesignTokens.accent)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 11)
+                .padding(.horizontal, 12)
+                .background(
+                    (installURL == nil ? Color.secondary : JMDesignTokens.accent).opacity(0.12),
+                    in: RoundedRectangle(cornerRadius: JMDesignTokens.cardCornerRadius, style: .continuous)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(installURL == nil || appState.isDownloadingIPA)
+
+            if let directInstallFeedbackMessage, !directInstallFeedbackMessage.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(JMDesignTokens.accent)
+                        .padding(.top, 2)
+                    Text(directInstallFeedbackMessage)
+                        .font(.caption)
+                        .foregroundStyle(JMDesignTokens.accent)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Text("多任务模式下可直接唤起；单应用模式下请用上方分享导入")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            JMDesignTokens.cardBackground,
+            in: RoundedRectangle(cornerRadius: JMDesignTokens.cardCornerRadius, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: JMDesignTokens.cardCornerRadius, style: .continuous)
+                .strokeBorder(JMDesignTokens.hairlineColor, lineWidth: JMDesignTokens.hairlineWidth)
+        }
+    }
+
+    private func additionalActionsCard(for release: JMAppRelease) -> some View {
+        let canIgnore = appState.availableUpdate?.id == release.id
+
+        return VStack(spacing: 0) {
+            actionListRow(
+                icon: "plus.square.on.square",
+                title: "添加 LiveContainer 软件源",
+                subtitle: "单应用模式或 LiveContainer2 请优先点下方「复制源链接」手动添加",
+                tint: JMDesignTokens.accent
+            ) {
+                guard let url = JMLiveContainerLinks.addSourceURL() else {
+                    showTemporaryActionFeedback("软件源链接无效")
+                    return
+                }
+                openURL(url) { accepted in
+                    if !accepted, isSheetVisible {
+                        showTemporaryActionFeedback("未能唤起 LiveContainer，请点击「复制源链接」后在 LiveContainer 软件源中手动粘贴添加。")
+                    }
+                }
+            }
+
+            rowHairline
+
+            actionListRow(
+                icon: "doc.on.doc",
+                title: "复制源链接",
+                tint: JMDesignTokens.accent
+            ) {
+                UIPasteboard.general.string = JMConstants.liveContainerSourceURL
+                JMHaptics.success()
+                showTemporaryActionFeedback("已复制 LiveContainer 软件源链接")
+            }
+
+            rowHairline
+
+            actionListRow(
+                icon: "safari",
+                title: "在浏览器打开 Release",
+                tint: .primary
+            ) {
+                openURL(release.htmlURL)
+            }
+
+            if canIgnore {
+                rowHairline
+
+                actionListRow(
+                    icon: "eye.slash",
+                    title: "忽略此版本",
+                    tint: .secondary,
+                    titleColor: .secondary
+                ) {
+                    Task {
+                        await appState.ignoreAvailableUpdate()
+                    }
+                }
+            }
+
+            if let actionFeedbackMessage, !actionFeedbackMessage.isEmpty {
+                rowHairline
+
+                Text(actionFeedbackMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .background(
+            JMDesignTokens.cardBackground,
+            in: RoundedRectangle(cornerRadius: JMDesignTokens.cardCornerRadius, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: JMDesignTokens.cardCornerRadius, style: .continuous)
+                .strokeBorder(JMDesignTokens.hairlineColor, lineWidth: JMDesignTokens.hairlineWidth)
+        }
+    }
+
+    private var rowHairline: some View {
+        Rectangle()
+            .fill(JMDesignTokens.hairlineColor)
+            .frame(height: JMDesignTokens.hairlineWidth)
+            .padding(.leading, 44)
+    }
+
+    private func actionListRow(
+        icon: String,
+        title: String,
+        subtitle: String? = nil,
+        tint: Color,
+        titleColor: Color = .primary,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.subheadline)
+                    .foregroundStyle(tint)
+                    .frame(width: 22)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline)
+                        .foregroundStyle(titleColor)
+                        .lineLimit(1)
+
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func startIPADownload() {
+        Task {
+            await appState.downloadAvailableUpdateIPA()
+        }
+    }
+
+    private func showTemporaryDirectInstallFeedback(_ message: String) {
+        directInstallFeedbackTask?.cancel()
+        directInstallFeedbackMessage = message
+        directInstallFeedbackTask = Task {
+            try? await Task.sleep(for: .seconds(4.0))
+            guard !Task.isCancelled else { return }
+            directInstallFeedbackMessage = nil
+            directInstallFeedbackTask = nil
+        }
+    }
+
+    private func showTemporaryActionFeedback(_ message: String) {
+        actionFeedbackTask?.cancel()
+        actionFeedbackMessage = message
+        actionFeedbackTask = Task {
+            try? await Task.sleep(for: .seconds(2.8))
+            guard !Task.isCancelled else { return }
+            actionFeedbackMessage = nil
+            actionFeedbackTask = nil
+        }
+    }
+
+    private static func formattedReleaseDate(_ date: Date) -> String {
+        date.formatted(date: .abbreviated, time: .omitted)
+    }
+
+    private static func formattedBytes(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+    }
+}
+
+private struct JMIPAFileShareSheet: UIViewControllerRepresentable {
+    let fileURL: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        let controller = UIActivityViewController(
+            activityItems: [fileURL],
+            applicationActivities: nil
+        )
+        if let popover = controller.popoverPresentationController {
+            let activeWindows = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap(\.windows)
+            if let anchorView = (activeWindows.first(where: \.isKeyWindow) ?? activeWindows.first)?.rootViewController?.view {
+                popover.sourceView = anchorView
+                popover.sourceRect = CGRect(
+                    x: anchorView.bounds.midX,
+                    y: anchorView.bounds.midY,
+                    width: 1,
+                    height: 1
+                )
+            }
+            popover.permittedArrowDirections = []
+        }
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

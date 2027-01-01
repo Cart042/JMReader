@@ -2875,3 +2875,1018 @@ public enum JMCommentCarPlateParser {
         return result
     }
 }
+
+// MARK: - App Update (GitHub Releases & LiveContainer)
+
+public struct JMAppRelease: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { tagName }
+    public let tagName: String
+    public let version: String
+    public let title: String
+    public let releaseNotes: String
+    public let publishedAt: Date?
+    public let htmlURL: URL
+    public let ipaDownloadURL: URL?
+    public let ipaFileName: String?
+    public let ipaSizeBytes: Int64?
+    public let isPrerelease: Bool
+
+    public init(
+        tagName: String,
+        version: String? = nil,
+        title: String,
+        releaseNotes: String,
+        publishedAt: Date? = nil,
+        htmlURL: URL,
+        ipaDownloadURL: URL? = nil,
+        ipaFileName: String? = nil,
+        ipaSizeBytes: Int64? = nil,
+        isPrerelease: Bool = false
+    ) {
+        self.tagName = tagName
+        if let version {
+            let normalized = JMAppVersionComparator.normalize(version)
+            self.version = normalized.isEmpty ? JMAppVersionComparator.normalize(tagName) : normalized
+        } else {
+            self.version = JMAppVersionComparator.normalize(tagName)
+        }
+        self.title = title
+        self.releaseNotes = releaseNotes
+        self.publishedAt = publishedAt
+        self.htmlURL = htmlURL
+        self.ipaDownloadURL = ipaDownloadURL
+        self.ipaFileName = ipaFileName
+        self.ipaSizeBytes = ipaSizeBytes
+        self.isPrerelease = isPrerelease
+    }
+}
+
+public enum JMAppUpdateCheckResult: Sendable, Equatable {
+    case updateAvailable(currentVersion: String, release: JMAppRelease)
+    case upToDate(currentVersion: String, latestRelease: JMAppRelease?)
+    case noReleasesFound(currentVersion: String)
+}
+
+public enum JMAppUpdateError: Error, LocalizedError, Sendable, Equatable {
+    case invalidURL
+    case httpStatus(Int)
+    case rateLimited
+    case decodingFailed(String)
+    case missingIPAAsset
+    case invalidIPAArchive
+    case downloadFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidURL:
+            return "更新地址无效，请稍后重试。"
+        case let .httpStatus(code):
+            return "检查更新失败（HTTP \(code)）。"
+        case .rateLimited:
+            return "GitHub API 请求过于频繁，请稍后再试。"
+        case let .decodingFailed(reason):
+            return "解析版本信息失败：\(reason)"
+        case .missingIPAAsset:
+            return "该版本暂未提供可下载的 IPA 安装包。"
+        case .invalidIPAArchive:
+            return "下载的文件不是有效的 IPA 安装包，请重试。"
+        case let .downloadFailed(reason):
+            return "下载安装包失败：\(reason)"
+        }
+    }
+}
+
+public enum JMAppVersionComparator {
+    public static func normalize(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first, first == "v" || first == "V" else {
+            return trimmed
+        }
+        let remainder = trimmed.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines)
+        if remainder.isEmpty {
+            return ""
+        }
+        if let next = remainder.first, next.isASCII && next.isNumber {
+            return remainder
+        }
+        return trimmed
+    }
+
+    public static func compare(_ lhs: String, _ rhs: String) -> Int {
+        let left = parse(lhs)
+        let right = parse(rhs)
+
+        let coreCount = max(left.core.count, right.core.count)
+        let zeroSegment = Substring("0")
+        for idx in 0..<coreCount {
+            let leftSegment = idx < left.core.count ? left.core[idx] : zeroSegment
+            let rightSegment = idx < right.core.count ? right.core[idx] : zeroSegment
+            let cmp = compareNumericStrings(leftSegment, rightSegment)
+            if cmp != 0 {
+                return cmp
+            }
+        }
+
+        switch (left.prerelease, right.prerelease) {
+        case (nil, nil):
+            return 0
+        case (nil, .some):
+            return 1
+        case (.some, nil):
+            return -1
+        case let (.some(lhsIds), .some(rhsIds)):
+            let minCount = min(lhsIds.count, rhsIds.count)
+            for idx in 0..<minCount {
+                let leftId = lhsIds[idx]
+                let rightId = rhsIds[idx]
+                if leftId == rightId {
+                    continue
+                }
+                let leftIsNumeric = !leftId.isEmpty && leftId.allSatisfy { $0.isASCII && $0.isNumber }
+                let rightIsNumeric = !rightId.isEmpty && rightId.allSatisfy { $0.isASCII && $0.isNumber }
+                switch (leftIsNumeric, rightIsNumeric) {
+                case (true, true):
+                    let cmp = compareNumericStrings(leftId, rightId)
+                    if cmp != 0 {
+                        return cmp
+                    }
+                case (true, false):
+                    return -1
+                case (false, true):
+                    return 1
+                case (false, false):
+                    return leftId.utf8.lexicographicallyPrecedes(rightId.utf8) ? -1 : 1
+                }
+            }
+            if lhsIds.count != rhsIds.count {
+                return lhsIds.count < rhsIds.count ? -1 : 1
+            }
+            return 0
+        }
+    }
+
+    private struct ParsedVersion {
+        let core: [Substring]
+        let prerelease: [Substring]?
+    }
+
+    private static func parse(_ raw: String) -> ParsedVersion {
+        let normalized = normalize(raw)
+        let withoutBuild: String
+        if let plusIndex = normalized.firstIndex(of: "+") {
+            withoutBuild = String(normalized[..<plusIndex])
+        } else {
+            withoutBuild = normalized
+        }
+
+        let corePart: String
+        let prereleaseIds: [Substring]?
+        if let hyphenIndex = withoutBuild.firstIndex(of: "-") {
+            corePart = String(withoutBuild[..<hyphenIndex])
+            let suffix = withoutBuild[withoutBuild.index(after: hyphenIndex)...]
+            prereleaseIds = suffix.isEmpty ? nil : suffix.split(separator: ".", omittingEmptySubsequences: false)
+        } else {
+            corePart = withoutBuild
+            prereleaseIds = nil
+        }
+
+        let coreSegments: [Substring] = corePart
+            .split(separator: ".", omittingEmptySubsequences: false)
+            .map { segment in
+                segment.prefix(while: { $0.isASCII && $0.isNumber })
+            }
+
+        return ParsedVersion(core: coreSegments, prerelease: prereleaseIds)
+    }
+
+    private static func compareNumericStrings(_ lhs: Substring, _ rhs: Substring) -> Int {
+        let left = lhs.drop(while: { $0 == "0" })
+        let right = rhs.drop(while: { $0 == "0" })
+        if left.count != right.count {
+            return left.count < right.count ? -1 : 1
+        }
+        if left == right {
+            return 0
+        }
+        return left.utf8.lexicographicallyPrecedes(right.utf8) ? -1 : 1
+    }
+}
+
+public enum JMLiveContainerLinks {
+    public static func installURL(for ipaURL: URL) -> URL? {
+        guard let scheme = ipaURL.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = ipaURL.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return makeLiveContainerLink(action: "install", targetURLString: ipaURL.absoluteString)
+    }
+
+    public static func addSourceURL(sourceURLString: String = JMConstants.liveContainerSourceURL) -> URL? {
+        let trimmed = sourceURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let sourceURL = URL(string: trimmed),
+              let scheme = sourceURL.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = sourceURL.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return makeLiveContainerLink(action: "source", targetURLString: sourceURL.absoluteString)
+    }
+
+    private static func makeLiveContainerLink(action: String, targetURLString: String) -> URL? {
+        var components = URLComponents()
+        components.scheme = "livecontainer"
+        components.host = action
+        components.queryItems = [
+            URLQueryItem(name: "url", value: targetURLString)
+        ]
+        if let encodedQuery = components.percentEncodedQuery, encodedQuery.contains("+") {
+            components.percentEncodedQuery = encodedQuery.replacingOccurrences(of: "+", with: "%2B")
+        }
+        return components.url
+    }
+}
+
+public actor JMAppUpdateChecker {
+    public static let shared = JMAppUpdateChecker()
+
+    public static let autoCheckEnabledDefaultsKey = "jmreader.app_update.auto_check_enabled"
+    public static let lastCheckedAtDefaultsKey = "jmreader.app_update.last_checked_at"
+    public static let ignoredVersionDefaultsKey = "jmreader.app_update.ignored_version"
+
+    public static let defaultDownloadSession: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.httpMaximumConnectionsPerHost = 4
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 300
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        return URLSession(configuration: configuration)
+    }()
+
+    private struct GitHubReleaseAssetDTO: Decodable, Sendable {
+        let name: String?
+        let size: Int64?
+        let browserDownloadURL: String?
+        let state: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case name
+            case size
+            case browserDownloadURL = "browser_download_url"
+            case state
+        }
+    }
+
+    private struct GitHubReleaseDTO: Decodable, Sendable {
+        let tagName: String?
+        let name: String?
+        let body: String?
+        let publishedAt: String?
+        let htmlURL: String?
+        let draft: Bool?
+        let prerelease: Bool?
+        let assets: [GitHubReleaseAssetDTO]?
+
+        private enum CodingKeys: String, CodingKey {
+            case tagName = "tag_name"
+            case name
+            case body
+            case publishedAt = "published_at"
+            case htmlURL = "html_url"
+            case draft
+            case prerelease
+            case assets
+        }
+    }
+
+    private let transport: any JMHTTPTransport
+    private let downloadSession: URLSession
+    private let latestReleaseURL: String
+    private let releasesListURL: String
+    private let currentVersionProvider: @Sendable () -> String
+    private let currentBuildVersionProvider: @Sendable () -> String
+    private let userDefaultsSuiteName: String?
+    private let cacheDirectoryURL: URL?
+    private let now: @Sendable () -> Date
+
+    public init(
+        transport: any JMHTTPTransport = URLSessionHTTPTransport(),
+        downloadSession: URLSession = JMAppUpdateChecker.defaultDownloadSession,
+        latestReleaseURL: String = JMConstants.githubLatestReleaseURL,
+        releasesListURL: String = JMConstants.githubReleasesListURL,
+        currentVersionProvider: @escaping @Sendable () -> String = { JMAppUpdateChecker.bundleShortVersion() },
+        currentBuildVersionProvider: @escaping @Sendable () -> String = { JMAppUpdateChecker.bundleBuildVersion() },
+        userDefaultsSuiteName: String? = nil,
+        cacheDirectoryURL: URL? = nil,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.transport = transport
+        self.downloadSession = downloadSession
+        self.latestReleaseURL = latestReleaseURL
+        self.releasesListURL = releasesListURL
+        self.currentVersionProvider = currentVersionProvider
+        self.currentBuildVersionProvider = currentBuildVersionProvider
+        self.userDefaultsSuiteName = userDefaultsSuiteName
+        self.cacheDirectoryURL = cacheDirectoryURL
+        self.now = now
+    }
+
+    public nonisolated static func bundleShortVersion(from bundle: Bundle = .main) -> String {
+        let raw = (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0"
+        let normalized = JMAppVersionComparator.normalize(raw)
+        return normalized.isEmpty ? "1.0" : normalized
+    }
+
+    public nonisolated static func bundleBuildVersion(from bundle: Bundle = .main) -> String {
+        let raw = (bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? "1"
+        return raw.isEmpty ? "1" : raw
+    }
+
+    public func currentAppVersion() -> String {
+        let normalized = JMAppVersionComparator.normalize(currentVersionProvider())
+        return normalized.isEmpty ? "1.0" : normalized
+    }
+
+    public func currentBuildVersion() -> String {
+        let trimmed = currentBuildVersionProvider().trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "1" : trimmed
+    }
+
+    public func isAutoCheckEnabled() -> Bool {
+        let defaults = Self.makeUserDefaults(suiteName: userDefaultsSuiteName)
+        guard defaults.object(forKey: Self.autoCheckEnabledDefaultsKey) != nil else {
+            return true
+        }
+        return defaults.bool(forKey: Self.autoCheckEnabledDefaultsKey)
+    }
+
+    public func setAutoCheckEnabled(_ enabled: Bool) {
+        let defaults = Self.makeUserDefaults(suiteName: userDefaultsSuiteName)
+        defaults.set(enabled, forKey: Self.autoCheckEnabledDefaultsKey)
+    }
+
+    public func lastCheckedAt() -> Date? {
+        let defaults = Self.makeUserDefaults(suiteName: userDefaultsSuiteName)
+        guard let raw = defaults.object(forKey: Self.lastCheckedAtDefaultsKey) else {
+            return nil
+        }
+        if let date = raw as? Date {
+            return date
+        }
+        if let number = raw as? NSNumber {
+            let timestamp = number.doubleValue
+            return timestamp.isFinite ? Date(timeIntervalSince1970: timestamp) : nil
+        }
+        return nil
+    }
+
+    public func ignoredVersion() -> String? {
+        let defaults = Self.makeUserDefaults(suiteName: userDefaultsSuiteName)
+        guard let raw = defaults.string(forKey: Self.ignoredVersionDefaultsKey) else {
+            return nil
+        }
+        let normalized = JMAppVersionComparator.normalize(raw)
+        return normalized.isEmpty ? nil : normalized
+    }
+
+    public func ignoreVersion(_ version: String) {
+        let defaults = Self.makeUserDefaults(suiteName: userDefaultsSuiteName)
+        let normalized = JMAppVersionComparator.normalize(version)
+        if normalized.isEmpty {
+            defaults.removeObject(forKey: Self.ignoredVersionDefaultsKey)
+        } else {
+            defaults.set(normalized, forKey: Self.ignoredVersionDefaultsKey)
+        }
+    }
+
+    public func clearIgnoredVersion() {
+        let defaults = Self.makeUserDefaults(suiteName: userDefaultsSuiteName)
+        defaults.removeObject(forKey: Self.ignoredVersionDefaultsKey)
+    }
+
+    public func shouldPerformAutomaticCheck() -> Bool {
+        guard isAutoCheckEnabled() else {
+            return false
+        }
+        if let lastChecked = lastCheckedAt() {
+            let elapsed = now().timeIntervalSince(lastChecked)
+            if elapsed.isFinite && elapsed >= 0 && elapsed < JMConstants.updateCheckCooldown {
+                return false
+            }
+        }
+        return true
+    }
+
+    public func checkForUpdates(force: Bool = false) async throws -> JMAppUpdateCheckResult {
+        try Task.checkCancellation()
+
+        let currentVersion = currentAppVersion()
+        let latestRequest = try Self.makeGitHubAPIRequest(urlString: latestReleaseURL, appVersion: currentVersion)
+
+        let (latestData, latestResponse) = try await fetchData(for: latestRequest)
+        try Task.checkCancellation()
+
+        let resolvedRelease: JMAppRelease?
+        if Self.isRateLimitResponse(latestResponse, body: latestData) {
+            throw JMAppUpdateError.rateLimited
+        } else if (200...299).contains(latestResponse.statusCode) {
+            let dto = try Self.decodeSingleRelease(from: latestData)
+            if dto.draft == true {
+                resolvedRelease = try await fetchFallbackReleaseFromList(appVersion: currentVersion)
+            } else {
+                resolvedRelease = try Self.mapRelease(dto)
+            }
+        } else if latestResponse.statusCode == 404 {
+            resolvedRelease = try await fetchFallbackReleaseFromList(appVersion: currentVersion)
+        } else {
+            throw JMAppUpdateError.httpStatus(latestResponse.statusCode)
+        }
+
+        try Task.checkCancellation()
+        recordLastCheckedAt(now())
+
+        guard let release = resolvedRelease else {
+            return .noReleasesFound(currentVersion: currentVersion)
+        }
+
+        if JMAppVersionComparator.compare(release.version, currentVersion) > 0 {
+            if !force,
+               let ignored = ignoredVersion(),
+               JMAppVersionComparator.compare(ignored, release.version) == 0 {
+                return .upToDate(currentVersion: currentVersion, latestRelease: release)
+            }
+            return .updateAvailable(currentVersion: currentVersion, release: release)
+        }
+
+        return .upToDate(currentVersion: currentVersion, latestRelease: release)
+    }
+
+    public func downloadIPA(
+        for release: JMAppRelease,
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> URL {
+        guard let downloadURL = release.ipaDownloadURL else {
+            throw JMAppUpdateError.missingIPAAsset
+        }
+        guard Self.isValidHTTPURL(downloadURL) else {
+            throw JMAppUpdateError.invalidURL
+        }
+
+        try Task.checkCancellation()
+
+        let updatesDirectory = Self.resolvedUpdatesDirectoryURL(override: cacheDirectoryURL)
+        Self.cleanupFiles(in: updatesDirectory, removeRecentPartFiles: false)
+
+        let fileName = Self.sanitizedIPAFileName(
+            preferredName: release.ipaFileName,
+            fallbackURL: downloadURL,
+            version: release.version
+        )
+        let destinationURL = updatesDirectory.appendingPathComponent(fileName, isDirectory: false)
+        let currentVersion = currentAppVersion()
+        let session = downloadSession
+
+        return try await Self.streamDownloadIPA(
+            from: downloadURL,
+            to: destinationURL,
+            updatesDirectory: updatesDirectory,
+            session: session,
+            userAgentVersion: currentVersion,
+            fallbackExpectedBytes: release.ipaSizeBytes,
+            onProgress: onProgress
+        )
+    }
+
+    public func cleanupDownloadedIPAs() {
+        let updatesDirectory = Self.resolvedUpdatesDirectoryURL(override: cacheDirectoryURL)
+        Self.cleanupFiles(in: updatesDirectory, removeRecentPartFiles: true)
+    }
+
+    private func fetchFallbackReleaseFromList(appVersion: String) async throws -> JMAppRelease? {
+        try Task.checkCancellation()
+
+        let listRequest = try Self.makeGitHubAPIRequest(urlString: releasesListURL, appVersion: appVersion)
+        let (listData, listResponse) = try await fetchData(for: listRequest)
+        try Task.checkCancellation()
+
+        if Self.isRateLimitResponse(listResponse, body: listData) {
+            throw JMAppUpdateError.rateLimited
+        }
+        if listResponse.statusCode == 404 {
+            return nil
+        }
+        guard (200...299).contains(listResponse.statusCode) else {
+            throw JMAppUpdateError.httpStatus(listResponse.statusCode)
+        }
+
+        let releases = try Self.decodeReleaseList(from: listData)
+        guard let firstPublished = releases.first(where: { $0.draft != true }) else {
+            return nil
+        }
+        return try Self.mapRelease(firstPublished)
+    }
+
+    private func fetchData(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        do {
+            return try await transport.data(for: request)
+        } catch let error as CancellationError {
+            throw error
+        } catch let urlError as URLError where urlError.code == .cancelled && Task.isCancelled {
+            throw CancellationError()
+        } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            throw error
+        }
+    }
+
+    private func recordLastCheckedAt(_ date: Date) {
+        let defaults = Self.makeUserDefaults(suiteName: userDefaultsSuiteName)
+        defaults.set(date.timeIntervalSince1970, forKey: Self.lastCheckedAtDefaultsKey)
+    }
+
+    private nonisolated static func makeUserDefaults(suiteName: String?) -> UserDefaults {
+        if let suiteName, let suite = UserDefaults(suiteName: suiteName) {
+            return suite
+        }
+        return .standard
+    }
+
+    private nonisolated static func isValidHTTPURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    private nonisolated static func makeGitHubAPIRequest(urlString: String, appVersion: String) throws -> URLRequest {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed), isValidHTTPURL(url) else {
+            throw JMAppUpdateError.invalidURL
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = false
+        request.timeoutInterval = 15
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        request.setValue("JMReader/\(appVersion)", forHTTPHeaderField: "User-Agent")
+        return request
+    }
+
+    private nonisolated static func isRateLimitResponse(_ response: HTTPURLResponse, body: Data?) -> Bool {
+        if response.statusCode == 429 {
+            return true
+        }
+        guard response.statusCode == 403 else {
+            return false
+        }
+        if let remaining = response.value(forHTTPHeaderField: "X-RateLimit-Remaining")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           remaining == "0" {
+            return true
+        }
+        if let retryAfter = response.value(forHTTPHeaderField: "Retry-After")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !retryAfter.isEmpty {
+            return true
+        }
+        if let body,
+           let text = String(data: body, encoding: .utf8)?.lowercased(),
+           text.contains("rate limit") {
+            return true
+        }
+        return false
+    }
+
+    private nonisolated static func stripUTF8BOM(from data: Data) -> Data {
+        if data.starts(with: [0xEF, 0xBB, 0xBF]) {
+            return Data(data.dropFirst(3))
+        }
+        return data
+    }
+
+    private nonisolated static func decodeSingleRelease(from data: Data) throws -> GitHubReleaseDTO {
+        let cleaned = stripUTF8BOM(from: data)
+        do {
+            return try JSONDecoder().decode(GitHubReleaseDTO.self, from: cleaned)
+        } catch {
+            throw JMAppUpdateError.decodingFailed(error.localizedDescription)
+        }
+    }
+
+    private nonisolated static func decodeReleaseList(from data: Data) throws -> [GitHubReleaseDTO] {
+        let cleaned = stripUTF8BOM(from: data)
+        do {
+            return try JSONDecoder().decode([GitHubReleaseDTO].self, from: cleaned)
+        } catch {
+            throw JMAppUpdateError.decodingFailed(error.localizedDescription)
+        }
+    }
+
+    private nonisolated static func mapRelease(_ dto: GitHubReleaseDTO) throws -> JMAppRelease {
+        let tagName = (dto.tagName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tagName.isEmpty else {
+            throw JMAppUpdateError.decodingFailed("Missing tag_name")
+        }
+        let version = JMAppVersionComparator.normalize(tagName)
+        guard !version.isEmpty else {
+            throw JMAppUpdateError.decodingFailed("Invalid version tag: \(tagName)")
+        }
+
+        let rawTitle = (dto.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = rawTitle.isEmpty ? tagName : rawTitle
+        let releaseNotes = dto.body ?? ""
+        let publishedAt = parseISO8601Date(dto.publishedAt)
+
+        let htmlURL: URL
+        if let rawHTML = dto.htmlURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsedHTML = URL(string: rawHTML),
+           isValidHTTPURL(parsedHTML) {
+            htmlURL = parsedHTML
+        } else if let fallbackURL = URL(string: JMConstants.githubReleasesPageURL) {
+            htmlURL = fallbackURL
+        } else {
+            throw JMAppUpdateError.decodingFailed("Invalid html_url")
+        }
+
+        let selectedAsset = selectIPAAsset(from: dto.assets ?? [])
+        let ipaDownloadURL: URL?
+        let ipaFileName: String?
+        let ipaSizeBytes: Int64?
+        if let asset = selectedAsset,
+           let rawDownloadURL = asset.browserDownloadURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsedDownloadURL = URL(string: rawDownloadURL),
+           isValidHTTPURL(parsedDownloadURL) {
+            ipaDownloadURL = parsedDownloadURL
+            let trimmedName = (asset.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            ipaFileName = trimmedName.isEmpty ? nil : trimmedName
+            ipaSizeBytes = asset.size.flatMap { $0 >= 0 ? $0 : nil }
+        } else {
+            ipaDownloadURL = nil
+            ipaFileName = nil
+            ipaSizeBytes = nil
+        }
+
+        return JMAppRelease(
+            tagName: tagName,
+            version: version,
+            title: title,
+            releaseNotes: releaseNotes,
+            publishedAt: publishedAt,
+            htmlURL: htmlURL,
+            ipaDownloadURL: ipaDownloadURL,
+            ipaFileName: ipaFileName,
+            ipaSizeBytes: ipaSizeBytes,
+            isPrerelease: dto.prerelease ?? false
+        )
+    }
+
+    private nonisolated static func selectIPAAsset(from assets: [GitHubReleaseAssetDTO]) -> GitHubReleaseAssetDTO? {
+        let validAssets = assets.filter { asset in
+            if let state = asset.state?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !state.isEmpty,
+               state != "uploaded" {
+                return false
+            }
+            guard let rawURL = asset.browserDownloadURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let url = URL(string: rawURL),
+                  isValidHTTPURL(url) else {
+                return false
+            }
+            return true
+        }
+
+        if let exactPreferred = validAssets.first(where: {
+            ($0.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == JMConstants.preferredIPAAssetName
+        }) {
+            return exactPreferred
+        }
+        if let caseInsensitivePreferred = validAssets.first(where: {
+            ($0.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                .caseInsensitiveCompare(JMConstants.preferredIPAAssetName) == .orderedSame
+        }) {
+            return caseInsensitivePreferred
+        }
+        return validAssets.first(where: {
+            ($0.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasSuffix(".ipa")
+        })
+    }
+
+    private nonisolated static func parseISO8601Date(_ raw: String?) -> Date? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        let fractionalFormatter = ISO8601DateFormatter()
+        fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let parsed = fractionalFormatter.date(from: trimmed) {
+            return parsed
+        }
+        let standardFormatter = ISO8601DateFormatter()
+        standardFormatter.formatOptions = [.withInternetDateTime]
+        return standardFormatter.date(from: trimmed)
+    }
+
+    private nonisolated static func resolvedUpdatesDirectoryURL(override: URL?) -> URL {
+        if let override {
+            return override
+        }
+        let cachesBase = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return cachesBase.appendingPathComponent("JMReaderUpdates", isDirectory: true)
+    }
+
+    private nonisolated static func cleanupFiles(in directoryURL: URL, removeRecentPartFiles: Bool) {
+        guard FileManager.default.fileExists(atPath: directoryURL.path),
+              let contents = try? FileManager.default.contentsOfDirectory(
+                at: directoryURL,
+                includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
+                options: []
+              ) else {
+            return
+        }
+
+        let stalePartCutoff = Date().addingTimeInterval(-300)
+        for fileURL in contents {
+            let resourceValues = try? fileURL.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey])
+            if resourceValues?.isDirectory == true {
+                continue
+            }
+            let ext = fileURL.pathExtension.lowercased()
+            if ext == "ipa" {
+                try? FileManager.default.removeItem(at: fileURL)
+            } else if ext == "part" {
+                if removeRecentPartFiles {
+                    try? FileManager.default.removeItem(at: fileURL)
+                } else if let modified = resourceValues?.contentModificationDate,
+                          modified < stalePartCutoff {
+                    try? FileManager.default.removeItem(at: fileURL)
+                }
+            }
+        }
+    }
+
+    internal nonisolated static func sanitizedIPAFileName(
+        preferredName: String?,
+        fallbackURL: URL,
+        version: String
+    ) -> String {
+        let maxStemLength = 160
+        let candidateRaw = [
+            preferredName?.trimmingCharacters(in: .whitespacesAndNewlines),
+            fallbackURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        ]
+        .compactMap { $0 }
+        .first { !$0.isEmpty && $0 != "/" } ?? JMConstants.preferredIPAAssetName
+
+        let lastComponent = candidateRaw
+            .replacingOccurrences(of: "\\", with: "/")
+            .split(separator: "/")
+            .last
+            .map(String.init) ?? JMConstants.preferredIPAAssetName
+
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+        var sanitizedScalars = String.UnicodeScalarView()
+        for scalar in lastComponent.unicodeScalars {
+            if allowed.contains(scalar) {
+                sanitizedScalars.append(scalar)
+            } else {
+                sanitizedScalars.append("_")
+            }
+        }
+
+        let sanitized = String(sanitizedScalars)
+            .replacingOccurrences(of: "..", with: "_")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "._-"))
+
+        let stem: String
+        if sanitized.isEmpty {
+            let safeVersion = String(version.unicodeScalars.filter { allowed.contains($0) })
+            if safeVersion.isEmpty {
+                return JMConstants.preferredIPAAssetName
+            }
+            stem = "JMReader-\(safeVersion)"
+        } else if sanitized.lowercased().hasSuffix(".ipa") {
+            let withoutExt = String(sanitized.dropLast(4))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "._-"))
+            if withoutExt.isEmpty {
+                let safeVersion = String(version.unicodeScalars.filter { allowed.contains($0) })
+                if safeVersion.isEmpty {
+                    return JMConstants.preferredIPAAssetName
+                }
+                stem = "JMReader-\(safeVersion)"
+            } else {
+                stem = withoutExt
+            }
+        } else {
+            stem = sanitized
+        }
+
+        let cappedStem = String(stem.prefix(maxStemLength))
+            .trimmingCharacters(in: CharacterSet(charactersIn: "._-"))
+        let finalStem = cappedStem.isEmpty ? "JMReader-unsigned" : cappedStem
+        return "\(finalStem).ipa"
+    }
+
+    private nonisolated static func streamDownloadIPA(
+        from downloadURL: URL,
+        to destinationURL: URL,
+        updatesDirectory: URL,
+        session: URLSession,
+        userAgentVersion: String,
+        fallbackExpectedBytes: Int64?,
+        onProgress: (@Sendable (Double) -> Void)?
+    ) async throws -> URL {
+        try Task.checkCancellation()
+
+        var request = URLRequest(url: downloadURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.httpShouldHandleCookies = false
+        request.timeoutInterval = 60
+        request.setValue("JMReader/\(userAgentVersion)", forHTTPHeaderField: "User-Agent")
+
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await session.bytes(for: request)
+        } catch let error as CancellationError {
+            throw error
+        } catch let urlError as URLError where urlError.code == .cancelled && Task.isCancelled {
+            throw CancellationError()
+        } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            throw JMAppUpdateError.downloadFailed(error.localizedDescription)
+        }
+
+        try Task.checkCancellation()
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw JMAppUpdateError.downloadFailed("服务器返回了非 HTTP 响应")
+        }
+        if isRateLimitResponse(httpResponse, body: nil) {
+            throw JMAppUpdateError.rateLimited
+        }
+        guard (200...299).contains(httpResponse.statusCode) else {
+            throw JMAppUpdateError.httpStatus(httpResponse.statusCode)
+        }
+
+        let expectedBytes: Int64
+        if httpResponse.expectedContentLength > 0 {
+            expectedBytes = httpResponse.expectedContentLength
+        } else if let fallbackExpectedBytes, fallbackExpectedBytes > 0 {
+            expectedBytes = fallbackExpectedBytes
+        } else {
+            expectedBytes = 0
+        }
+
+        do {
+            try FileManager.default.createDirectory(at: updatesDirectory, withIntermediateDirectories: true)
+        } catch {
+            throw JMAppUpdateError.downloadFailed("无法创建更新缓存目录：\(error.localizedDescription)")
+        }
+
+        let partFileURL = updatesDirectory.appendingPathComponent(
+            "\(destinationURL.lastPathComponent).\(UUID().uuidString).part",
+            isDirectory: false
+        )
+        guard FileManager.default.createFile(atPath: partFileURL.path, contents: nil) else {
+            throw JMAppUpdateError.downloadFailed("无法创建临时下载文件")
+        }
+
+        var movedToDestination = false
+        defer {
+            if !movedToDestination {
+                try? FileManager.default.removeItem(at: partFileURL)
+            }
+        }
+
+        let chunkSize = 64 * 1024
+        var buffer = Data()
+        buffer.reserveCapacity(chunkSize)
+        var magicHeader: [UInt8] = []
+        magicHeader.reserveCapacity(4)
+        var totalWritten: Int64 = 0
+        var lastReportedProgress: Double = -1.0
+        var lastProgressTimestamp = Date.distantPast
+
+        if expectedBytes > 0, !Task.isCancelled {
+            lastReportedProgress = 0.0
+            lastProgressTimestamp = Date()
+            onProgress?(0.0)
+        }
+
+        do {
+            let fileHandle = try FileHandle(forWritingTo: partFileURL)
+            var isHandleClosed = false
+            defer {
+                if !isHandleClosed {
+                    try? fileHandle.close()
+                }
+            }
+
+            for try await byte in bytes {
+                if magicHeader.count < 4 {
+                    magicHeader.append(byte)
+                    if magicHeader.count == 4 && magicHeader != [0x50, 0x4B, 0x03, 0x04] {
+                        throw JMAppUpdateError.invalidIPAArchive
+                    }
+                }
+
+                buffer.append(byte)
+                if buffer.count >= chunkSize {
+                    try Task.checkCancellation()
+                    try fileHandle.write(contentsOf: buffer)
+                    totalWritten += Int64(buffer.count)
+                    buffer.removeAll(keepingCapacity: true)
+
+                    if expectedBytes > 0, !Task.isCancelled {
+                        let rawFraction = Double(totalWritten) / Double(expectedBytes)
+                        let clamped = min(max(rawFraction, 0.0), 0.99)
+                        let nowTime = Date()
+                        if clamped > lastReportedProgress
+                            && (clamped - lastReportedProgress >= 0.01
+                                || nowTime.timeIntervalSince(lastProgressTimestamp) >= 0.1) {
+                            lastReportedProgress = clamped
+                            lastProgressTimestamp = nowTime
+                            onProgress?(clamped)
+                        }
+                    }
+                }
+            }
+
+            try Task.checkCancellation()
+
+            if !buffer.isEmpty {
+                try fileHandle.write(contentsOf: buffer)
+                totalWritten += Int64(buffer.count)
+                buffer.removeAll(keepingCapacity: false)
+            }
+
+            guard totalWritten >= 4, magicHeader == [0x50, 0x4B, 0x03, 0x04] else {
+                throw JMAppUpdateError.invalidIPAArchive
+            }
+
+            try fileHandle.synchronize()
+            try fileHandle.close()
+            isHandleClosed = true
+        } catch let error as CancellationError {
+            throw error
+        } catch let error as JMAppUpdateError {
+            throw error
+        } catch let urlError as URLError where urlError.code == .cancelled && Task.isCancelled {
+            throw CancellationError()
+        } catch {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
+            throw JMAppUpdateError.downloadFailed(error.localizedDescription)
+        }
+
+        try Task.checkCancellation()
+
+        do {
+            if FileManager.default.fileExists(atPath: destinationURL.path) {
+                _ = try FileManager.default.replaceItemAt(
+                    destinationURL,
+                    withItemAt: partFileURL,
+                    backupItemName: nil,
+                    options: []
+                )
+            } else {
+                do {
+                    try FileManager.default.moveItem(at: partFileURL, to: destinationURL)
+                } catch let moveError as CocoaError where moveError.code == .fileWriteFileExists {
+                    _ = try FileManager.default.replaceItemAt(
+                        destinationURL,
+                        withItemAt: partFileURL,
+                        backupItemName: nil,
+                        options: []
+                    )
+                }
+            }
+            movedToDestination = true
+        } catch {
+            throw JMAppUpdateError.downloadFailed("保存安装包失败：\(error.localizedDescription)")
+        }
+
+        if !Task.isCancelled && lastReportedProgress < 1.0 {
+            onProgress?(1.0)
+        }
+
+        return destinationURL
+    }
+}

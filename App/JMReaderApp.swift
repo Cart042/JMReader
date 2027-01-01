@@ -273,6 +273,9 @@ struct JMReaderApp: App {
                 }
                 let manager = downloadManager
                 let state = appState
+                Task(priority: .utility) {
+                    await state.checkForUpdates(manual: false)
+                }
                 async let downloadRecovery: Void = {
                     await manager.recoverInterruptedTasks()
                     await state.refreshDownloadState()
@@ -521,6 +524,16 @@ struct JMReaderApp: App {
                             .padding(.vertical, 1)
                             .background(JMDesignTokens.accent, in: Capsule())
                             .offset(x: 11, y: -4)
+                    } else if tab == .settings, appState.availableUpdate != nil {
+                        Circle()
+                            .fill(JMDesignTokens.accent)
+                            .frame(width: 8, height: 8)
+                            .overlay {
+                                Circle()
+                                    .stroke(Color(.systemBackground), lineWidth: 1.5)
+                            }
+                            .offset(x: 4, y: -2)
+                            .accessibilityLabel("发现新版本")
                     }
                 }
 

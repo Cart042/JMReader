@@ -27,34 +27,181 @@ jobs:
       - name: Show Xcode version
         run: xcodebuild -version
 
+      - name: Resolve release version metadata
+        id: version
+        run: |
+          set -euo pipefail
+          project_marketing="$(awk -F'[=;]' '/MARKETING_VERSION =/ {gsub(/^[[:space:]"]+|[[:space:]"]+$/, "", $2); print $2; exit}' JMReader.xcodeproj/project.pbxproj || true)"
+          project_build="$(awk -F'[=;]' '/CURRENT_PROJECT_VERSION =/ {gsub(/^[[:space:]"]+|[[:space:]"]+$/, "", $2); print $2; exit}' JMReader.xcodeproj/project.pbxproj || true)"
+          project_marketing="${project_marketing:-1.0}"
+          project_build="${project_build:-1}"
+
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            is_tag="true"
+            release_tag="${GITHUB_REF_NAME}"
+            tag_regex='^v[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$'
+            if [[ ! "$release_tag" =~ $tag_regex ]]; then
+              echo "error: invalid release tag '${release_tag}'; expected format vX.Y[.Z][-prerelease]" >&2
+              exit 1
+            fi
+            marketing_version="${release_tag#v}"
+            build_number="${GITHUB_RUN_NUMBER}"
+            {
+              echo "MARKETING_VERSION=${marketing_version}"
+              echo "CURRENT_PROJECT_VERSION=${build_number}"
+            } >> "$GITHUB_ENV"
+          else
+            is_tag="false"
+            marketing_version="${project_marketing}"
+            build_number="${project_build}"
+            release_tag="v${marketing_version}"
+          fi
+
+          {
+            echo "is_tag=${is_tag}"
+            echo "tag=${release_tag}"
+            echo "marketing_version=${marketing_version}"
+            echo "build_number=${build_number}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release metadata: is_tag=${is_tag}, tag=${release_tag}, version=${marketing_version}, build=${build_number}"
+
       - name: Simulator clean build verification
         run: |
+          set -euo pipefail
+          extra_args=()
+          if [[ -n "${MARKETING_VERSION:-}" ]]; then
+            extra_args+=("MARKETING_VERSION=${MARKETING_VERSION}")
+          fi
+          if [[ -n "${CURRENT_PROJECT_VERSION:-}" ]]; then
+            extra_args+=("CURRENT_PROJECT_VERSION=${CURRENT_PROJECT_VERSION}")
+          fi
           xcodebuild \
             -project JMReader.xcodeproj \
             -scheme JMReader \
             -destination 'generic/platform=iOS Simulator' \
-            clean build
+            clean build \
+            ${extra_args[@]+"${extra_args[@]}"}
 
       - name: Build unsigned Release iphoneos IPA
         run: chmod +x ./build_unsigned_ipa.sh && ./build_unsigned_ipa.sh
 
       - name: Verify JMReader-unsigned.ipa
+        env:
+          IS_TAG: ${{ steps.version.outputs.is_tag }}
+          EXPECTED_MARKETING_VERSION: ${{ steps.version.outputs.marketing_version }}
+          EXPECTED_BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
         run: |
+          set -euo pipefail
           test -s JMReader-unsigned.ipa
           ipa_listing="$(unzip -l JMReader-unsigned.ipa)"
           printf '%s\n' "$ipa_listing"
           grep -Fq "Payload/JMReader.app/JMReader" <<< "$ipa_listing"
+          if [[ "$IS_TAG" == "true" && -x "/usr/libexec/PlistBuddy" ]]; then
+            tmp_dir="$(mktemp -d)"
+            trap 'rm -rf "$tmp_dir"' EXIT
+            unzip -p JMReader-unsigned.ipa Payload/JMReader.app/Info.plist > "${tmp_dir}/Info.plist"
+            actual_short="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${tmp_dir}/Info.plist")"
+            actual_build="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "${tmp_dir}/Info.plist")"
+            echo "Verified IPA Info.plist: CFBundleShortVersionString=${actual_short}, CFBundleVersion=${actual_build}"
+            test "$actual_short" = "$EXPECTED_MARKETING_VERSION"
+            test "$actual_build" = "$EXPECTED_BUILD_NUMBER"
+          fi
 
-      - name: Upload unsigned IPA artifact
+      - name: Generate and validate altstore-source.json
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_TAG: ${{ steps.version.outputs.is_tag }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          APP_MARKETING_VERSION: ${{ steps.version.outputs.marketing_version }}
+          APP_BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          python3 scripts/generate_altstore_source.py --self-test
+
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          prior_source_json="${tmp_dir}/prior-source.json"
+          prior_releases_json="${tmp_dir}/prior-releases.json"
+          release_notes_file="${tmp_dir}/release-notes.md"
+          : > "$prior_source_json"
+          printf '[]\n' > "$prior_releases_json"
+          : > "$release_notes_file"
+          has_existing_release_body="false"
+
+          if [[ "$IS_TAG" == "true" ]]; then
+            if curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/altstore-source.json" -o "${tmp_dir}/latest-source.json" 2>/dev/null \
+              && python3 -m json.tool "${tmp_dir}/latest-source.json" >/dev/null 2>&1; then
+              mv "${tmp_dir}/latest-source.json" "$prior_source_json"
+            elif gh release download --repo "$GITHUB_REPOSITORY" --pattern "altstore-source.json" --clobber --output "${tmp_dir}/latest-source.json" 2>/dev/null \
+              && python3 -m json.tool "${tmp_dir}/latest-source.json" >/dev/null 2>&1; then
+              mv "${tmp_dir}/latest-source.json" "$prior_source_json"
+            else
+              echo "info: no prior latest altstore-source.json found; falling back to GitHub Releases API history" >&2
+            fi
+
+            if gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20" > "${tmp_dir}/gh-releases.json" 2>/dev/null \
+              && python3 -m json.tool "${tmp_dir}/gh-releases.json" >/dev/null 2>&1; then
+              mv "${tmp_dir}/gh-releases.json" "$prior_releases_json"
+            else
+              echo "warning: unable to fetch prior GitHub releases; continuing with available history" >&2
+            fi
+
+            existing_body="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq '.body // ""' 2>/dev/null || true)"
+            if [[ -n "${existing_body//[[:space:]]/}" ]]; then
+              has_existing_release_body="true"
+              notes="$existing_body"
+            else
+              notes="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f "tag_name=${RELEASE_TAG}" --jq '.body // ""' 2>/dev/null || true)"
+            fi
+            if [[ -n "${notes//[[:space:]]/}" ]]; then
+              printf '%s\n' "$notes" > "$release_notes_file"
+            fi
+          else
+            printf 'CI build verification (%s)\n' "${GITHUB_SHA:0:7}" > "$release_notes_file"
+          fi
+
+          echo "has_existing_release_body=${has_existing_release_body}" >> "$GITHUB_OUTPUT"
+
+          gen_args=(
+            --repo "$GITHUB_REPOSITORY"
+            --tag "$RELEASE_TAG"
+            --version "$APP_MARKETING_VERSION"
+            --build-number "$APP_BUILD_NUMBER"
+            --ipa-path JMReader-unsigned.ipa
+            --ipa-name JMReader-unsigned.ipa
+            --info-plist App/Info.plist
+            --release-notes-file "$release_notes_file"
+            --existing-releases-json "$prior_releases_json"
+            --output altstore-source.json
+          )
+          if [[ -s "$prior_source_json" ]]; then
+            gen_args+=(--existing-source-json "$prior_source_json")
+          fi
+
+          python3 scripts/generate_altstore_source.py "${gen_args[@]}"
+
+          test -s altstore-source.json
+          python3 -m json.tool altstore-source.json >/dev/null
+
+      - name: Upload unsigned IPA and AltStore source artifacts
         uses: actions/upload-artifact@v4
         with:
           name: JMReader-unsigned
-          path: JMReader-unsigned.ipa
+          path: |
+            JMReader-unsigned.ipa
+            altstore-source.json
           if-no-files-found: error
 
-      - name: Attach unsigned IPA to GitHub Release
+      - name: Attach unsigned IPA and AltStore source to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: JMReader-unsigned.ipa
-          generate_release_notes: true
+          files: |
+            JMReader-unsigned.ipa
+            altstore-source.json
+          fail_on_unmatched_files: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
+          generate_release_notes: ${{ steps.source.outputs.has_existing_release_body != 'true' }}
