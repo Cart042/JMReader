@@ -1,0 +1,124 @@
+name: Refresh Release AltStore Source
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing GitHub Release tag (e.g. v1.1.0)
+        required: true
+        type: string
+      build_number:
+        description: Numeric CFBundleVersion / build number of the published IPA (e.g. 9)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  refresh-altstore-source:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Refresh and upload altstore-source.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          APP_BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+
+          tag_regex='^v[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$'
+          if [[ ! "$RELEASE_TAG" =~ $tag_regex ]]; then
+            echo "error: invalid release tag '${RELEASE_TAG}'; expected format vX.Y[.Z][-prerelease]" >&2
+            exit 1
+          fi
+
+          build_regex='^[0-9]+$'
+          if [[ ! "$APP_BUILD_NUMBER" =~ $build_regex ]]; then
+            echo "error: invalid build_number '${APP_BUILD_NUMBER}'; expected digits only" >&2
+            exit 1
+          fi
+
+          APP_MARKETING_VERSION="${RELEASE_TAG#v}"
+          echo "Refreshing altstore-source.json for tag=${RELEASE_TAG}, version=${APP_MARKETING_VERSION}, build=${APP_BUILD_NUMBER}"
+
+          python3 scripts/generate_altstore_source.py --self-test
+
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          prior_source_json="${tmp_dir}/prior-source.json"
+          prior_releases_json="${tmp_dir}/prior-releases.json"
+          release_notes_file="${tmp_dir}/release-notes.md"
+          release_json_file="${tmp_dir}/target-release.json"
+          : > "$prior_source_json"
+          printf '[]\n' > "$prior_releases_json"
+          : > "$release_notes_file"
+
+          if ! gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" > "$release_json_file"; then
+            echo "error: GitHub Release '${RELEASE_TAG}' not found in ${GITHUB_REPOSITORY}" >&2
+            exit 1
+          fi
+          python3 -m json.tool "$release_json_file" >/dev/null
+
+          release_body="$(jq -r '.body // ""' "$release_json_file")"
+          if [[ -n "${release_body//[[:space:]]/}" ]]; then
+            printf '%s\n' "$release_body" > "$release_notes_file"
+          fi
+          release_published_at="$(jq -r '.published_at // ""' "$release_json_file")"
+
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern "JMReader-unsigned.ipa" \
+            --output JMReader-unsigned.ipa \
+            --clobber
+          test -s JMReader-unsigned.ipa
+          echo "Downloaded JMReader-unsigned.ipa ($(stat -c%s JMReader-unsigned.ipa) bytes)"
+
+          if curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/altstore-source.json" -o "${tmp_dir}/latest-source.json" 2>/dev/null \
+            && python3 -m json.tool "${tmp_dir}/latest-source.json" >/dev/null 2>&1; then
+            mv "${tmp_dir}/latest-source.json" "$prior_source_json"
+          elif gh release download --repo "$GITHUB_REPOSITORY" --pattern "altstore-source.json" --clobber --output "${tmp_dir}/latest-source.json" 2>/dev/null \
+            && python3 -m json.tool "${tmp_dir}/latest-source.json" >/dev/null 2>&1; then
+            mv "${tmp_dir}/latest-source.json" "$prior_source_json"
+          else
+            echo "info: no prior latest altstore-source.json found; falling back to GitHub Releases API history" >&2
+          fi
+
+          if gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=20" > "${tmp_dir}/gh-releases.json" 2>/dev/null \
+            && python3 -m json.tool "${tmp_dir}/gh-releases.json" >/dev/null 2>&1; then
+            mv "${tmp_dir}/gh-releases.json" "$prior_releases_json"
+          else
+            echo "warning: unable to fetch prior GitHub releases; continuing with available history" >&2
+          fi
+
+          gen_args=(
+            --repo "$GITHUB_REPOSITORY"
+            --tag "$RELEASE_TAG"
+            --version "$APP_MARKETING_VERSION"
+            --build-number "$APP_BUILD_NUMBER"
+            --ipa-path JMReader-unsigned.ipa
+            --ipa-name JMReader-unsigned.ipa
+            --info-plist App/Info.plist
+            --release-notes-file "$release_notes_file"
+            --existing-releases-json "$prior_releases_json"
+            --output altstore-source.json
+          )
+          if [[ -n "$release_published_at" ]]; then
+            gen_args+=(--date "$release_published_at")
+          fi
+          if [[ -s "$prior_source_json" ]]; then
+            gen_args+=(--existing-source-json "$prior_source_json")
+          fi
+
+          python3 scripts/generate_altstore_source.py "${gen_args[@]}"
+
+          test -s altstore-source.json
+          python3 -m json.tool altstore-source.json >/dev/null
+
+          gh release upload "$RELEASE_TAG" altstore-source.json \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
