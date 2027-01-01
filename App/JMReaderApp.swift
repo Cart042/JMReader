@@ -154,10 +154,7 @@ struct JMReaderApp: App {
     }
 
     private var isReaderOnTop: Bool {
-        if case .reader = appState.navigationPath.last {
-            return true
-        }
-        return false
+        appState.isReaderOnTop
     }
 
     private var effectiveColorScheme: ColorScheme? {
@@ -339,6 +336,9 @@ struct JMReaderApp: App {
             if let albumId = appState.detectedClipboardAlbumId, !isReaderOnTop, !shouldShowPrivacyOverlay {
                 JMClipboardBannerView(
                     albumId: albumId,
+                    onSearch: {
+                        appState.searchDetectedClipboardAlbum()
+                    },
                     onOpen: {
                         appState.openDetectedClipboardAlbum()
                     },

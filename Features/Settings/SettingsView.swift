@@ -441,9 +441,26 @@ public struct SettingsView: View {
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text("剪贴板车牌号检测")
-                        Text("切回前台时识别 JM 车牌号，关闭后不再读取剪贴板")
+                        Text("切回前台时自动读取剪贴板中的连续或零散数字编号，关闭后不再读取剪贴板")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            if appState.isClipboardDetectionEnabled {
+                Toggle(isOn: Bindable(appState).isClipboardAutoSearchEnabled) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(JMDesignTokens.accent)
+                            .frame(width: 22)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("识别后自动搜索")
+                            Text("识别到编号后自动跳转到搜索页并搜索；阅读漫画时或关闭后仅展示底部提示。可在系统设置中将「从其他 App 粘贴」设为「允许」以减少弹窗")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -1312,6 +1329,7 @@ public struct SettingsView: View {
 
     private func copyLiveContainerSourceURL() {
         UIPasteboard.general.string = JMConstants.liveContainerSourceURL
+        appState.registerSelfCopiedPasteboard()
         JMHaptics.success()
         showTemporarySourceFeedback("已复制 LiveContainer 软件源链接")
     }
@@ -2216,6 +2234,7 @@ private struct JMAppUpdateSheet: View {
                 tint: JMDesignTokens.accent
             ) {
                 UIPasteboard.general.string = JMConstants.liveContainerSourceURL
+                appState.registerSelfCopiedPasteboard()
                 JMHaptics.success()
                 showTemporaryActionFeedback("已复制 LiveContainer 软件源链接")
             }

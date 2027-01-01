@@ -52,6 +52,7 @@
 		400000000000000000000049 /* DiscoveryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 300000000000000000000049 /* DiscoveryView.swift */; };
 		400000000000000000000050 /* AlbumCommentsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 300000000000000000000050 /* AlbumCommentsView.swift */; };
 		400000000000000000000045 /* JMStage5FeatureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 300000000000000000000045 /* JMStage5FeatureTests.swift */; };
+		400000000000000000000051 /* JMClipboardParserTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 300000000000000000000051 /* JMClipboardParserTests.swift */; };
 		400000000000000000000046 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 300000000000000000000046 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -114,6 +115,7 @@
 		300000000000000000000049 /* DiscoveryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoveryView.swift; sourceTree = "<group>"; };
 		300000000000000000000050 /* AlbumCommentsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlbumCommentsView.swift; sourceTree = "<group>"; };
 		300000000000000000000045 /* JMStage5FeatureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JMStage5FeatureTests.swift; sourceTree = "<group>"; };
+		300000000000000000000051 /* JMClipboardParserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JMClipboardParserTests.swift; sourceTree = "<group>"; };
 		300000000000000000000046 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -313,6 +315,7 @@
 				300000000000000000000031 /* JMStage3Tests.swift */,
 				300000000000000000000040 /* JMStage4Tests.swift */,
 				300000000000000000000045 /* JMStage5FeatureTests.swift */,
+				300000000000000000000051 /* JMClipboardParserTests.swift */,
 			);
 			path = JMReaderTests;
 			sourceTree = "<group>";
@@ -477,6 +480,7 @@
 				400000000000000000000031 /* JMStage3Tests.swift in Sources */,
 				400000000000000000000040 /* JMStage4Tests.swift in Sources */,
 				400000000000000000000045 /* JMStage5FeatureTests.swift in Sources */,
+				400000000000000000000051 /* JMClipboardParserTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
