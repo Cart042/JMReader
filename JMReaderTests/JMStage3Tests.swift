@@ -80,15 +80,26 @@ final class JMStage3Tests: XCTestCase {
     }
 
     @MainActor
-    func testAppStateClipboardEvaluationDismissAndOpen() {
-        let appState = AppState()
+    func testAppStateClipboardEvaluationDismissAndOpen() throws {
+        let suiteName = "JMStage3Tests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        addTeardownBlock {
+            UserDefaults.standard.removePersistentDomain(forName: suiteName)
+        }
+
+        let appState = AppState(userDefaults: defaults)
+        XCTAssertTrue(appState.isClipboardDetectionEnabled)
+        XCTAssertTrue(appState.isClipboardAutoSearchEnabled)
+        appState.isClipboardAutoSearchEnabled = false
         XCTAssertNil(appState.detectedClipboardAlbumId)
 
         appState.evaluateClipboardText("2026年11月")
         XCTAssertNil(appState.detectedClipboardAlbumId)
+        XCTAssertNil(appState.pendingHomeSearchRequest)
 
         appState.evaluateClipboardText("车牌号：JM421926")
         XCTAssertEqual(appState.detectedClipboardAlbumId, "421926")
+        XCTAssertNil(appState.pendingHomeSearchRequest)
 
         appState.dismissClipboardBanner()
         XCTAssertNil(appState.detectedClipboardAlbumId)
@@ -99,6 +110,18 @@ final class JMStage3Tests: XCTestCase {
         appState.openDetectedClipboardAlbum()
         XCTAssertNil(appState.detectedClipboardAlbumId)
         XCTAssertEqual(appState.navigationPath, [.album(id: "987654", summary: nil)])
+
+        appState.evaluateClipboardText("JM1248799")
+        XCTAssertEqual(appState.detectedClipboardAlbumId, "1248799")
+
+        appState.searchDetectedClipboardAlbum()
+        XCTAssertNil(appState.detectedClipboardAlbumId)
+        XCTAssertEqual(appState.selectedRootTab, .home)
+        XCTAssertTrue(appState.navigationPath.isEmpty)
+        let searchRequest = try XCTUnwrap(appState.consumePendingHomeSearchRequest())
+        XCTAssertEqual(searchRequest.query, "1248799")
+        XCTAssertEqual(searchRequest.sort, .latest)
+        XCTAssertFalse(searchRequest.allowDirectRedirect)
     }
 
     @MainActor

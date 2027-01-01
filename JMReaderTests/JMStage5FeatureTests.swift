@@ -1337,6 +1337,8 @@ final class JMStage5FeatureTests: XCTestCase {
         let appState = AppState(userDefaults: defaults)
 
         XCTAssertTrue(appState.isClipboardDetectionEnabled)
+        XCTAssertTrue(appState.isClipboardAutoSearchEnabled)
+        appState.isClipboardAutoSearchEnabled = false
 
         appState.evaluateClipboardText("JM421926")
         XCTAssertEqual(appState.detectedClipboardAlbumId, "421926")
@@ -1351,6 +1353,7 @@ final class JMStage5FeatureTests: XCTestCase {
 
         let restoredDisabled = AppState(userDefaults: defaults)
         XCTAssertFalse(restoredDisabled.isClipboardDetectionEnabled)
+        XCTAssertFalse(restoredDisabled.isClipboardAutoSearchEnabled)
         restoredDisabled.evaluateClipboardText("JM999888")
         XCTAssertNil(restoredDisabled.detectedClipboardAlbumId)
 
@@ -1381,6 +1384,251 @@ final class JMStage5FeatureTests: XCTestCase {
 
         restoredDisabled.evaluateClipboardText("JM777888")
         XCTAssertEqual(restoredDisabled.detectedClipboardAlbumId, "777888")
+    }
+
+    @MainActor
+    func testClipboardAutoSearchSettingDefaultsTrueAndPersists() {
+        let defaults = makeIsolatedUserDefaults()
+        let appState = AppState(userDefaults: defaults)
+
+        XCTAssertEqual(AppState.clipboardAutoSearchEnabledDefaultsKey, "jmreader.clipboard.auto_search_enabled")
+        XCTAssertTrue(appState.isClipboardAutoSearchEnabled)
+
+        appState.isClipboardAutoSearchEnabled = false
+        XCTAssertEqual(defaults.object(forKey: AppState.clipboardAutoSearchEnabledDefaultsKey) as? Bool, false)
+
+        let restoredDisabled = AppState(userDefaults: defaults)
+        XCTAssertFalse(restoredDisabled.isClipboardAutoSearchEnabled)
+
+        restoredDisabled.isClipboardAutoSearchEnabled = true
+        XCTAssertEqual(defaults.object(forKey: AppState.clipboardAutoSearchEnabledDefaultsKey) as? Bool, true)
+
+        let restoredEnabled = AppState(userDefaults: defaults)
+        XCTAssertTrue(restoredEnabled.isClipboardAutoSearchEnabled)
+    }
+
+    @MainActor
+    func testClipboardAutoSearchTriggersHomeSearchForScatteredAndCommentExamples() async throws {
+        let ts = fixedTimestamp
+        let appState = AppState(userDefaults: makeIsolatedUserDefaults())
+
+        // Seed stale banner & deep non-home navigation state.
+        appState.detectedClipboardAlbumId = "421926"
+        appState.selectedRootTab = .settings
+        appState.navigate(to: .favorites)
+        appState.navigate(to: .album(id: "421926", summary: nil))
+
+        // Example 1: scattered digits in comment prose.
+        appState.evaluateClipboardText(
+            "@！！！: 12级的加里奥48拳打出了799的高额伤害[钱]",
+            pasteboardChangeCount: 101
+        )
+        XCTAssertNil(appState.detectedClipboardAlbumId)
+        XCTAssertEqual(appState.selectedRootTab, .home)
+        XCTAssertTrue(appState.navigationPath.isEmpty)
+        XCTAssertTrue(appState.isHomeShowingSearchResults)
+
+        let firstRequest = try XCTUnwrap(appState.consumePendingHomeSearchRequest())
+        XCTAssertEqual(firstRequest.query, "1248799")
+        XCTAssertEqual(firstRequest.sort, .latest)
+        XCTAssertFalse(firstRequest.allowDirectRedirect)
+
+        // Feed the auto-search request into SearchViewModel and verify `/search` runs without direct redirect.
+        let env = makeApiEnvironment { request, _ in
+            XCTAssertEqual(request.path, "/search")
+            XCTAssertEqual(request.queryItems["search_query"], "1248799")
+            let payload: [String: Any] = [
+                "search_query": "1248799",
+                "total": 1,
+                "content": [
+                    [
+                        "id": "1248799",
+                        "author": "Author A",
+                        "description": "",
+                        "name": "Result 1248799",
+                        "image": "",
+                        "tags": []
+                    ]
+                ]
+            ]
+            return Stage5MockResponse(
+                statusCode: 200,
+                data: try Self.makeEncryptedEnvelope(jsonObject: payload, timestamp: ts)
+            )
+        }
+        let searchVM = SearchViewModel(apiClient: env.client, userDefaults: makeIsolatedUserDefaults())
+        searchVM.applyExternalSearch(
+            query: firstRequest.query,
+            sort: firstRequest.sort,
+            allowDirectRedirect: firstRequest.allowDirectRedirect
+        )
+        for _ in 0..<80 {
+            if !searchVM.isLoading && searchVM.hasSearched { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(searchVM.hasSearched)
+        XCTAssertEqual(searchVM.query, "1248799")
+        XCTAssertEqual(searchVM.items.map(\.id), ["1248799"])
+        XCTAssertNil(searchVM.pendingDirectRoute)
+
+        // Example 2: embedded full ID with CJK numeral noise in author handle.
+        appState.selectedRootTab = .account
+        appState.navigate(to: .history)
+        appState.evaluateClipboardText(
+            "@发现老婆是变态，露出痞颜玩四爱: 1502543",
+            pasteboardChangeCount: 102
+        )
+        XCTAssertNil(appState.detectedClipboardAlbumId)
+        XCTAssertEqual(appState.selectedRootTab, .home)
+        XCTAssertTrue(appState.navigationPath.isEmpty)
+
+        let secondRequest = try XCTUnwrap(appState.consumePendingHomeSearchRequest())
+        XCTAssertNotEqual(secondRequest.id, firstRequest.id)
+        XCTAssertEqual(secondRequest.query, "1502543")
+        XCTAssertEqual(secondRequest.sort, .latest)
+        XCTAssertFalse(secondRequest.allowDirectRedirect)
+
+        // Example 3: single-digit scattered runs across a long comment with trailing zero.
+        appState.selectedRootTab = .settings
+        appState.navigate(to: .bookshelf)
+        appState.evaluateClipboardText(
+            "@Spark099: 火影忍者的主线是：1个鸣人，背负4代之子与9尾人柱力的命运，在第7班成长，经历1场忍界大战，集结5影，打破无限月读0",
+            pasteboardChangeCount: 103
+        )
+        XCTAssertNil(appState.detectedClipboardAlbumId)
+        XCTAssertEqual(appState.selectedRootTab, .home)
+        XCTAssertTrue(appState.navigationPath.isEmpty)
+
+        let thirdRequest = try XCTUnwrap(appState.pendingHomeSearchRequest)
+        XCTAssertEqual(thirdRequest.query, "1497150")
+        XCTAssertEqual(thirdRequest.sort, .latest)
+        XCTAssertFalse(thirdRequest.allowDirectRedirect)
+
+        // Unrelated non-matching clipboard text leaves existing search request and navigation untouched.
+        appState.selectedRootTab = .account
+        appState.navigate(to: .favorites)
+        appState.evaluateClipboardText("今天天气不错，没有编号", pasteboardChangeCount: 104)
+        XCTAssertEqual(appState.pendingHomeSearchRequest, thirdRequest)
+        XCTAssertEqual(appState.selectedRootTab, .account)
+        XCTAssertEqual(appState.navigationPath, [.favorites])
+    }
+
+    @MainActor
+    func testClipboardAutoSearchFallsBackToBannerWhileReaderIsOnTopAndSupportsBannerSearch() throws {
+        let appState = AppState(userDefaults: makeIsolatedUserDefaults())
+        let readerContext = JMReaderContext(
+            albumId: "421926",
+            albumTitle: "Active Reading Album",
+            chapterId: "421927",
+            chapterTitle: "第1话",
+            chapterSort: 1,
+            chapters: [JMChapterSummary(id: "421927", sort: 1, name: "第1话")]
+        )
+        appState.navigate(to: .album(id: "421926", summary: nil))
+        appState.navigate(to: .reader(readerContext))
+        XCTAssertTrue(appState.isReaderOnTop)
+
+        // While actively reading, clipboard detection falls back to banner without popping the reader.
+        appState.evaluateClipboardText(
+            "@！！！: 12级的加里奥48拳打出了799的高额伤害[钱]",
+            pasteboardChangeCount: 200
+        )
+        XCTAssertTrue(appState.isReaderOnTop)
+        XCTAssertEqual(appState.navigationPath.count, 2)
+        XCTAssertNil(appState.pendingHomeSearchRequest)
+        XCTAssertEqual(appState.detectedClipboardAlbumId, "1248799")
+
+        // Explicit banner search clears the banner and triggers Home search without direct redirect.
+        appState.searchDetectedClipboardAlbum()
+        XCTAssertNil(appState.detectedClipboardAlbumId)
+        XCTAssertFalse(appState.isReaderOnTop)
+        XCTAssertEqual(appState.selectedRootTab, .home)
+        XCTAssertTrue(appState.navigationPath.isEmpty)
+        XCTAssertTrue(appState.isHomeShowingSearchResults)
+
+        let request = try XCTUnwrap(appState.consumePendingHomeSearchRequest())
+        XCTAssertEqual(request.query, "1248799")
+        XCTAssertEqual(request.sort, .latest)
+        XCTAssertFalse(request.allowDirectRedirect)
+
+        // Calling searchDetectedClipboardAlbum with no active banner is a no-op.
+        appState.searchDetectedClipboardAlbum()
+        XCTAssertNil(appState.pendingHomeSearchRequest)
+    }
+
+    @MainActor
+    func testClipboardAutoSearchDisabledUsesBannerOnlyWithoutRouting() {
+        let appState = AppState(userDefaults: makeIsolatedUserDefaults())
+        appState.isClipboardAutoSearchEnabled = false
+        appState.selectedRootTab = .account
+        appState.navigate(to: .history)
+
+        appState.evaluateClipboardText(
+            "@发现老婆是变态，露出痞颜玩四爱: 1502543",
+            pasteboardChangeCount: 300
+        )
+
+        XCTAssertEqual(appState.detectedClipboardAlbumId, "1502543")
+        XCTAssertNil(appState.pendingHomeSearchRequest)
+        XCTAssertEqual(appState.selectedRootTab, .account)
+        XCTAssertEqual(appState.navigationPath, [.history])
+    }
+
+    @MainActor
+    func testClipboardChangeCountDedupSelfCopiedPasteboardAndDisabledDetectionSuppression() throws {
+        let appState = AppState(userDefaults: makeIsolatedUserDefaults())
+        let scatteredComment = "@！！！: 12级的加里奥48拳打出了799的高额伤害[钱]"
+
+        // 1. Same pasteboardChangeCount is deduplicated and does not re-trigger after consumption.
+        appState.evaluateClipboardText(scatteredComment, pasteboardChangeCount: 400)
+        let initialRequest = try XCTUnwrap(appState.consumePendingHomeSearchRequest())
+        XCTAssertEqual(initialRequest.query, "1248799")
+
+        appState.selectedRootTab = .settings
+        appState.navigate(to: .favorites)
+        appState.evaluateClipboardText(scatteredComment, pasteboardChangeCount: 400)
+        XCTAssertNil(appState.pendingHomeSearchRequest)
+        XCTAssertNil(appState.detectedClipboardAlbumId)
+        XCTAssertEqual(appState.selectedRootTab, .settings)
+        XCTAssertEqual(appState.navigationPath, [.favorites])
+
+        // 2. General self-copy registration prevents re-triggering on self-copied comments.
+        appState.detectedClipboardAlbumId = "999888"
+        appState.registerSelfCopiedPasteboard(changeCount: 401)
+        XCTAssertNil(appState.detectedClipboardAlbumId)
+
+        appState.evaluateClipboardText(scatteredComment, pasteboardChangeCount: 401)
+        XCTAssertNil(appState.pendingHomeSearchRequest)
+        XCTAssertNil(appState.detectedClipboardAlbumId)
+
+        // Even after toggling detection off and back on, the same self-copied changeCount stays suppressed.
+        appState.isClipboardDetectionEnabled = false
+        appState.isClipboardDetectionEnabled = true
+        appState.evaluateClipboardText(scatteredComment, pasteboardChangeCount: 401)
+        XCTAssertNil(appState.pendingHomeSearchRequest)
+        XCTAssertNil(appState.detectedClipboardAlbumId)
+
+        // External copy with a newer changeCount clears self-copy suppression and triggers auto-search.
+        appState.evaluateClipboardText("@发现老婆是变态，露出痞颜玩四爱: 1502543", pasteboardChangeCount: 402)
+        let externalRequest = try XCTUnwrap(appState.consumePendingHomeSearchRequest())
+        XCTAssertEqual(externalRequest.query, "1502543")
+        XCTAssertFalse(externalRequest.allowDirectRedirect)
+
+        // 3. Disabling clipboard detection suppresses both auto-search and banner mode.
+        appState.selectedRootTab = .account
+        appState.navigate(to: .bookshelf)
+        appState.isClipboardDetectionEnabled = false
+
+        appState.evaluateClipboardText(scatteredComment, pasteboardChangeCount: 403)
+        XCTAssertNil(appState.pendingHomeSearchRequest)
+        XCTAssertNil(appState.detectedClipboardAlbumId)
+        XCTAssertEqual(appState.selectedRootTab, .account)
+        XCTAssertEqual(appState.navigationPath, [.bookshelf])
+
+        appState.isClipboardAutoSearchEnabled = false
+        appState.evaluateClipboardText("JM1502543", pasteboardChangeCount: 404)
+        XCTAssertNil(appState.pendingHomeSearchRequest)
+        XCTAssertNil(appState.detectedClipboardAlbumId)
     }
 
     // MARK: - 9. P0-4 Reader Memory Window Trimming (±5 when > 13 Loaded)
@@ -2640,6 +2888,7 @@ final class JMStage5FeatureTests: XCTestCase {
     @MainActor
     func testClipboardSelfCopiedAlbumIdExpiresWhenChangeCountChanges() {
         let appState = AppState(userDefaults: makeIsolatedUserDefaults())
+        appState.isClipboardAutoSearchEnabled = false
 
         appState.registerSelfCopiedAlbumId("421926", pasteboardChangeCount: 100)
         // Same pasteboard changeCount keeps suppression active.

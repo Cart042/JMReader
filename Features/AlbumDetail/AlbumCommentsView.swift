@@ -637,6 +637,7 @@ public struct AlbumCommentsView: View {
         if !comment.content.isEmpty {
             Button {
                 UIPasteboard.general.string = comment.content
+                appState.registerSelfCopiedPasteboard()
                 viewModel.showToast("已复制评论内容")
             } label: {
                 Label("复制内容", systemImage: "doc.on.doc")

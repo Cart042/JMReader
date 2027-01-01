@@ -178,6 +178,7 @@ public final class AppState {
     public static let appearanceModeDefaultsKey = "jmreader.appearance.mode"
     public static let lastDailyCheckInDatesDefaultsKey = "jmreader.account.last_daily_checkin_dates"
     public static let clipboardDetectionEnabledDefaultsKey = "jmreader.clipboard.detection_enabled"
+    public static let clipboardAutoSearchEnabledDefaultsKey = "jmreader.clipboard.auto_search_enabled"
     public static let autoDailyCheckInEnabledDefaultsKey = "jmreader.account.auto_daily_checkin_enabled"
     public static let autoCheckInFailureRetryCooldown: TimeInterval = 60
 
@@ -200,10 +201,18 @@ public final class AppState {
                 clipboardInspectionGeneration &+= 1
                 clipboardInspectionTask?.cancel()
                 clipboardInspectionTask = nil
+                pendingInspectionChangeCount = nil
                 detectedClipboardAlbumId = nil
             } else if !oldValue {
                 lastPasteboardChangeCount = nil
+                pendingInspectionChangeCount = nil
             }
+        }
+    }
+
+    public var isClipboardAutoSearchEnabled: Bool {
+        didSet {
+            userDefaults.set(isClipboardAutoSearchEnabled, forKey: Self.clipboardAutoSearchEnabledDefaultsKey)
         }
     }
 
@@ -276,6 +285,7 @@ public final class AppState {
     private var modelContext: ModelContext?
     private var reauthDepth: Int = 0
     private var lastPasteboardChangeCount: Int?
+    private var pendingInspectionChangeCount: Int?
     private var lastSelfCopiedAlbumId: String?
     private var lastSelfCopiedChangeCount: Int?
     private var clipboardInspectionTask: Task<Void, Never>? = nil
@@ -323,6 +333,7 @@ public final class AppState {
         let rawMode = userDefaults.string(forKey: Self.appearanceModeDefaultsKey)
         self.appearanceMode = rawMode.flatMap(JMAppearanceMode.init(rawValue:)) ?? .system
         self.isClipboardDetectionEnabled = (userDefaults.object(forKey: Self.clipboardDetectionEnabledDefaultsKey) as? Bool) ?? true
+        self.isClipboardAutoSearchEnabled = (userDefaults.object(forKey: Self.clipboardAutoSearchEnabledDefaultsKey) as? Bool) ?? true
         self.isAutoDailyCheckInEnabled = (userDefaults.object(forKey: Self.autoDailyCheckInEnabledDefaultsKey) as? Bool) ?? true
         self.isAutoUpdateCheckEnabled = (userDefaults.object(forKey: JMAppUpdateChecker.autoCheckEnabledDefaultsKey) as? Bool) ?? true
     }
@@ -340,6 +351,13 @@ public final class AppState {
     }
 
     // MARK: - Navigation
+
+    public var isReaderOnTop: Bool {
+        if case .reader = navigationPath.last {
+            return true
+        }
+        return false
+    }
 
     public var shouldShowRootTabBar: Bool {
         navigationPath.isEmpty && !(selectedRootTab == .home && isHomeShowingSearchResults)
@@ -381,6 +399,19 @@ public final class AppState {
 
     // MARK: - Clipboard Inspection
 
+    public func registerSelfCopiedPasteboard(changeCount: Int? = nil) {
+        let resolvedChangeCount = changeCount ?? UIPasteboard.general.changeCount
+        lastSelfCopiedAlbumId = nil
+        lastSelfCopiedChangeCount = resolvedChangeCount
+        lastPasteboardChangeCount = resolvedChangeCount
+
+        clipboardInspectionGeneration &+= 1
+        clipboardInspectionTask?.cancel()
+        clipboardInspectionTask = nil
+        pendingInspectionChangeCount = nil
+        detectedClipboardAlbumId = nil
+    }
+
     public func registerSelfCopiedAlbumId(_ albumId: String, pasteboardChangeCount: Int? = nil) {
         let normalized = normalizedIdentifier(albumId)
         guard !normalized.isEmpty else { return }
@@ -393,6 +424,7 @@ public final class AppState {
         clipboardInspectionGeneration &+= 1
         clipboardInspectionTask?.cancel()
         clipboardInspectionTask = nil
+        pendingInspectionChangeCount = nil
         if detectedClipboardAlbumId == normalized {
             detectedClipboardAlbumId = nil
         }
@@ -405,17 +437,23 @@ public final class AppState {
             clipboardInspectionGeneration &+= 1
             clipboardInspectionTask?.cancel()
             clipboardInspectionTask = nil
+            pendingInspectionChangeCount = nil
             detectedClipboardAlbumId = nil
             return
         }
 
         let pasteboard = UIPasteboard.general
         let changeCount = pasteboard.changeCount
-        guard changeCount != lastPasteboardChangeCount else {
+        guard changeCount != lastPasteboardChangeCount,
+              changeCount != pendingInspectionChangeCount else {
             return
         }
         if let selfCopyCount = lastSelfCopiedChangeCount {
             if changeCount == selfCopyCount {
+                clipboardInspectionGeneration &+= 1
+                clipboardInspectionTask?.cancel()
+                clipboardInspectionTask = nil
+                pendingInspectionChangeCount = nil
                 lastPasteboardChangeCount = changeCount
                 detectedClipboardAlbumId = nil
                 return
@@ -425,6 +463,10 @@ public final class AppState {
         }
 
         guard pasteboard.hasStrings else {
+            clipboardInspectionGeneration &+= 1
+            clipboardInspectionTask?.cancel()
+            clipboardInspectionTask = nil
+            pendingInspectionChangeCount = nil
             lastPasteboardChangeCount = changeCount
             detectedClipboardAlbumId = nil
             return
@@ -432,11 +474,15 @@ public final class AppState {
 
         clipboardInspectionGeneration &+= 1
         let generation = clipboardInspectionGeneration
+        pendingInspectionChangeCount = changeCount
         clipboardInspectionTask?.cancel()
         clipboardInspectionTask = Task { @MainActor [weak self] in
             defer {
                 if let self, self.clipboardInspectionGeneration == generation {
                     self.clipboardInspectionTask = nil
+                    if self.pendingInspectionChangeCount == changeCount {
+                        self.pendingInspectionChangeCount = nil
+                    }
                 }
             }
 
@@ -468,7 +514,6 @@ public final class AppState {
             }
 
             let rawText = UIPasteboard.general.string
-            self.lastPasteboardChangeCount = changeCount
             self.evaluateClipboardText(rawText, pasteboardChangeCount: changeCount)
         }
     }
@@ -478,23 +523,42 @@ public final class AppState {
             detectedClipboardAlbumId = nil
             return
         }
-        if let pasteboardChangeCount,
-           let selfCopyCount = lastSelfCopiedChangeCount,
-           pasteboardChangeCount != selfCopyCount {
-            lastSelfCopiedAlbumId = nil
-            lastSelfCopiedChangeCount = nil
+
+        if let pasteboardChangeCount {
+            if let selfCopyCount = lastSelfCopiedChangeCount {
+                if pasteboardChangeCount == selfCopyCount {
+                    lastPasteboardChangeCount = pasteboardChangeCount
+                    detectedClipboardAlbumId = nil
+                    return
+                }
+                lastSelfCopiedAlbumId = nil
+                lastSelfCopiedChangeCount = nil
+            }
+            if pasteboardChangeCount == lastPasteboardChangeCount {
+                return
+            }
+            lastPasteboardChangeCount = pasteboardChangeCount
         }
-        guard let albumId = JMClipboardParser.extractAlbumId(from: raw) else {
+
+        guard let match = JMClipboardParser.extractMatch(from: raw) else {
             detectedClipboardAlbumId = nil
             return
         }
+        let albumId = match.albumId
+
         if albumId == lastSelfCopiedAlbumId {
             detectedClipboardAlbumId = nil
             return
         }
         lastSelfCopiedAlbumId = nil
         lastSelfCopiedChangeCount = nil
-        detectedClipboardAlbumId = albumId
+
+        if isClipboardAutoSearchEnabled && !isReaderOnTop {
+            detectedClipboardAlbumId = nil
+            openHomeSearch(query: albumId, sort: .latest, allowDirectRedirect: false)
+        } else {
+            detectedClipboardAlbumId = albumId
+        }
     }
 
     public func dismissClipboardBanner() {
@@ -502,38 +566,23 @@ public final class AppState {
     }
 
     private nonisolated static func clipboardMatchesCandidatePattern() async -> Bool {
-        let probePatterns: Set<PartialKeyPath<UIPasteboard.DetectedValues>> = [
-            \.probableWebURL,
-            \.number,
-            \.phoneNumbers,
-            \.postalAddresses,
-            \.moneyAmounts,
-            \.calendarEvents,
+        let disqualifyingPatterns: Set<PartialKeyPath<UIPasteboard.DetectedValues>> = [
             \.emailAddresses,
             \.flightNumbers,
             \.shipmentTrackingNumbers
         ]
         do {
-            let matched = try await UIPasteboard.general.detectedPatterns(for: probePatterns)
-            if matched.contains(\.probableWebURL) {
-                return true
-            }
-            guard matched.contains(\.number) else {
-                return false
-            }
-            let disqualifyingPatterns: Set<PartialKeyPath<UIPasteboard.DetectedValues>> = [
-                \.phoneNumbers,
-                \.postalAddresses,
-                \.moneyAmounts,
-                \.calendarEvents,
-                \.emailAddresses,
-                \.flightNumbers,
-                \.shipmentTrackingNumbers
-            ]
+            let matched = try await UIPasteboard.general.detectedPatterns(for: disqualifyingPatterns)
             return matched.isDisjoint(with: disqualifyingPatterns)
         } catch {
             return false
         }
+    }
+
+    public func searchDetectedClipboardAlbum() {
+        guard let albumId = detectedClipboardAlbumId else { return }
+        detectedClipboardAlbumId = nil
+        openHomeSearch(query: albumId, sort: .latest, allowDirectRedirect: false)
     }
 
     public func openDetectedClipboardAlbum() {

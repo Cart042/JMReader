@@ -198,21 +198,24 @@ public struct JMFlowLayout: Layout {
 
 public struct JMClipboardBannerView: View {
     public let albumId: String
+    public let onSearch: (() -> Void)?
     public let onOpen: () -> Void
     public let onDismiss: () -> Void
 
     public init(
         albumId: String,
+        onSearch: (() -> Void)? = nil,
         onOpen: @escaping () -> Void,
         onDismiss: @escaping () -> Void
     ) {
         self.albumId = albumId
+        self.onSearch = onSearch
         self.onOpen = onOpen
         self.onDismiss = onDismiss
     }
 
     public var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Capsule(style: .continuous)
                 .fill(JMDesignTokens.accent)
                 .frame(width: 3, height: 22)
@@ -221,24 +224,45 @@ public struct JMClipboardBannerView: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(JMDesignTokens.accent)
 
-            Text("检测到车牌号 JM\(albumId)")
+            Text(onSearch == nil ? "检测到车牌号 JM\(albumId)" : "检测到 JM\(albumId)")
                 .font(.subheadline.weight(.semibold))
                 .monospacedDigit()
                 .foregroundStyle(.primary)
                 .lineLimit(1)
-                .minimumScaleFactor(0.85)
+                .minimumScaleFactor(0.8)
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 2)
+
+            if let onSearch {
+                Button(action: onSearch) {
+                    Text("搜索")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(JMDesignTokens.accent)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(
+                            JMDesignTokens.accent.opacity(0.12),
+                            in: RoundedRectangle(cornerRadius: JMDesignTokens.chipCornerRadius, style: .continuous)
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: JMDesignTokens.chipCornerRadius, style: .continuous)
+                                .strokeBorder(JMDesignTokens.accent.opacity(0.35), lineWidth: JMDesignTokens.hairlineWidth)
+                        }
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .accessibilityLabel("搜索 JM\(albumId)")
+            }
 
             Button(action: onOpen) {
-                HStack(spacing: 4) {
+                HStack(spacing: 3) {
                     Text("直达作品")
                     Image(systemName: "arrow.right")
-                        .font(.caption.weight(.bold))
+                        .font(.caption2.weight(.bold))
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.white)
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 6)
                 .background(
                     JMDesignTokens.accent,
@@ -246,12 +270,13 @@ public struct JMClipboardBannerView: View {
                 )
             }
             .buttonStyle(.plain)
+            .fixedSize()
 
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 26, height: 26)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
