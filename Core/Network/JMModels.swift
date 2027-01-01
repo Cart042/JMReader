@@ -2,8 +2,148 @@ import Foundation
 
 // MARK: - HTTP Transport
 
+public struct JMHTTPMetrics: Sendable, Equatable {
+    public let connectMs: Double?
+    public let ttfbMs: Double?
+    public let totalMs: Double?
+    public let networkProtocol: String?
+    public let isReusedConnection: Bool
+
+    public init(
+        connectMs: Double? = nil,
+        ttfbMs: Double? = nil,
+        totalMs: Double? = nil,
+        networkProtocol: String? = nil,
+        isReusedConnection: Bool = false
+    ) {
+        self.connectMs = connectMs
+        self.ttfbMs = ttfbMs
+        self.totalMs = totalMs
+        self.networkProtocol = networkProtocol
+        self.isReusedConnection = isReusedConnection
+    }
+}
+
 public protocol JMHTTPTransport: Sendable {
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse)
+    func dataWithMetrics(for request: URLRequest) async throws -> (Data, HTTPURLResponse, JMHTTPMetrics?)
+}
+
+public extension JMHTTPTransport {
+    func dataWithMetrics(for request: URLRequest) async throws -> (Data, HTTPURLResponse, JMHTTPMetrics?) {
+        let (data, response) = try await data(for: request)
+        return (data, response, nil)
+    }
+}
+
+private final class JMTaskMetricsCollector: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var collectedMetrics: JMHTTPMetrics?
+
+    func snapshot() -> JMHTTPMetrics? {
+        lock.lock()
+        defer { lock.unlock() }
+        return collectedMetrics
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        let parsed = Self.extractMetrics(from: metrics)
+        lock.lock()
+        collectedMetrics = parsed
+        lock.unlock()
+    }
+
+    private static func extractMetrics(from taskMetrics: URLSessionTaskMetrics) -> JMHTTPMetrics? {
+        let transactions = taskMetrics.transactionMetrics
+        let selectedMetric = transactions.last(where: { $0.resourceFetchType == .networkLoad })
+            ?? transactions.last(where: { $0.resourceFetchType != .localCache })
+            ?? transactions.last
+        guard let metric = selectedMetric else {
+            let duration = taskMetrics.taskInterval.duration
+            guard duration.isFinite, duration >= 0 else { return nil }
+            return JMHTTPMetrics(totalMs: duration * 1000.0)
+        }
+
+        let isReused = metric.isReusedConnection
+
+        let connectMs: Double?
+        if isReused {
+            connectMs = 0
+        } else {
+            var connectSeconds = 0.0
+            var hasConnectTiming = false
+            if let dnsStart = metric.domainLookupStartDate, let dnsEnd = metric.domainLookupEndDate {
+                let delta = dnsEnd.timeIntervalSince(dnsStart)
+                if delta.isFinite, delta >= 0 {
+                    connectSeconds += delta
+                    hasConnectTiming = true
+                }
+            }
+            // URLSessionTaskTransactionMetrics.connectEndDate includes TLS handshake completion.
+            if let tcpStart = metric.connectStartDate, let tcpEnd = metric.connectEndDate {
+                let delta = tcpEnd.timeIntervalSince(tcpStart)
+                if delta.isFinite, delta >= 0 {
+                    connectSeconds += delta
+                    hasConnectTiming = true
+                }
+            } else if let tlsStart = metric.secureConnectionStartDate, let tlsEnd = metric.secureConnectionEndDate {
+                let delta = tlsEnd.timeIntervalSince(tlsStart)
+                if delta.isFinite, delta >= 0 {
+                    connectSeconds += delta
+                    hasConnectTiming = true
+                }
+            }
+            connectMs = hasConnectTiming ? connectSeconds * 1000.0 : nil
+        }
+
+        let ttfbMs: Double?
+        if let responseStart = metric.responseStartDate {
+            if let requestEnd = metric.requestEndDate {
+                let delta = responseStart.timeIntervalSince(requestEnd)
+                if delta.isFinite, delta >= 0 {
+                    ttfbMs = delta * 1000.0
+                } else if let requestStart = metric.requestStartDate {
+                    let startDelta = responseStart.timeIntervalSince(requestStart)
+                    ttfbMs = (startDelta.isFinite && startDelta >= 0) ? startDelta * 1000.0 : nil
+                } else {
+                    ttfbMs = nil
+                }
+            } else if let requestStart = metric.requestStartDate {
+                let startDelta = responseStart.timeIntervalSince(requestStart)
+                ttfbMs = (startDelta.isFinite && startDelta >= 0) ? startDelta * 1000.0 : nil
+            } else {
+                ttfbMs = nil
+            }
+        } else {
+            ttfbMs = nil
+        }
+
+        let totalMs: Double?
+        if let fetchStart = metric.fetchStartDate, let responseEnd = metric.responseEndDate {
+            let delta = responseEnd.timeIntervalSince(fetchStart)
+            if delta.isFinite, delta >= 0 {
+                totalMs = delta * 1000.0
+            } else {
+                let duration = taskMetrics.taskInterval.duration
+                totalMs = (duration.isFinite && duration >= 0) ? duration * 1000.0 : nil
+            }
+        } else {
+            let duration = taskMetrics.taskInterval.duration
+            totalMs = (duration.isFinite && duration >= 0) ? duration * 1000.0 : nil
+        }
+
+        return JMHTTPMetrics(
+            connectMs: connectMs,
+            ttfbMs: ttfbMs,
+            totalMs: totalMs,
+            networkProtocol: metric.networkProtocolName,
+            isReusedConnection: isReused
+        )
+    }
 }
 
 public struct URLSessionHTTPTransport: JMHTTPTransport, Sendable {
@@ -13,11 +153,18 @@ public struct URLSessionHTTPTransport: JMHTTPTransport, Sendable {
         configuration.timeoutIntervalForRequest = 20
         configuration.timeoutIntervalForResource = 60
         configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
         return URLSession(configuration: configuration)
     }()
 
     private let session: URLSession
 
+    /// Creates an HTTP transport backed by `session`.
+    /// - Note: `dataWithMetrics(for:)` expects `session.delegateQueue` to be serial (as in `defaultSession`
+    ///   and standard `URLSession(configuration:)`) so `urlSession(_:task:didFinishCollecting:)` completes
+    ///   before `session.data(for:delegate:)` resumes. With a concurrent custom `delegateQueue`, `metrics`
+    ///   may safely degrade to `nil` and callers fall back to wall-clock timing.
     public init(session: URLSession = URLSessionHTTPTransport.defaultSession) {
         self.session = session
     }
@@ -28,6 +175,15 @@ public struct URLSessionHTTPTransport: JMHTTPTransport, Sendable {
             throw JMApiError.nonHTTPResponse
         }
         return (data, httpResponse)
+    }
+
+    public func dataWithMetrics(for request: URLRequest) async throws -> (Data, HTTPURLResponse, JMHTTPMetrics?) {
+        let collector = JMTaskMetricsCollector()
+        let (data, response) = try await session.data(for: request, delegate: collector)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw JMApiError.nonHTTPResponse
+        }
+        return (data, httpResponse, collector.snapshot())
     }
 }
 
@@ -476,29 +632,78 @@ public struct JMApiEnvelope: Decodable, Sendable, Equatable {
     }
 }
 
+public struct JMImageShunt: Codable, Sendable, Equatable, Identifiable {
+    public var id: Int { key }
+    public let key: Int
+    public let title: String
+
+    private enum CodingKeys: String, CodingKey {
+        case key
+        case id
+        case value
+        case title
+        case name
+    }
+
+    public init(key: Int, title: String) {
+        self.key = key
+        self.title = title
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        guard let decodedKey = JMJSONDecode.int(in: container, forKey: .key)
+            ?? JMJSONDecode.int(in: container, forKey: .id)
+            ?? JMJSONDecode.int(in: container, forKey: .value) else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.key,
+                DecodingError.Context(
+                    codingPath: decoder.codingPath,
+                    debugDescription: "Missing or non-integer image shunt key"
+                )
+            )
+        }
+        self.key = decodedKey
+        let decodedTitle = JMJSONDecode.string(in: container, forKey: .title)
+            ?? JMJSONDecode.string(in: container, forKey: .name)
+            ?? ""
+        self.title = decodedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(key, forKey: .key)
+        try container.encode(title, forKey: .title)
+    }
+}
+
 public struct JMSetting: Codable, Sendable, Equatable {
     public let jm3Version: String?
     public let imgHost: String?
     public let logoPath: String?
     public let mainWebHost: String?
+    public let appShunts: [JMImageShunt]
 
     private enum CodingKeys: String, CodingKey {
         case jm3Version = "jm3_version"
         case imgHost = "img_host"
         case logoPath = "logo_path"
         case mainWebHost = "main_web_host"
+        case appShunts = "app_shunts"
     }
 
     public init(
         jm3Version: String? = nil,
         imgHost: String? = nil,
         logoPath: String? = nil,
-        mainWebHost: String? = nil
+        mainWebHost: String? = nil,
+        appShunts: [JMImageShunt] = []
     ) {
         self.jm3Version = jm3Version
         self.imgHost = imgHost
         self.logoPath = logoPath
         self.mainWebHost = mainWebHost
+        self.appShunts = appShunts
     }
 
     public init(from decoder: any Decoder) throws {
@@ -507,6 +712,7 @@ public struct JMSetting: Codable, Sendable, Equatable {
         self.imgHost = JMJSONDecode.string(in: container, forKey: .imgHost)
         self.logoPath = JMJSONDecode.string(in: container, forKey: .logoPath)
         self.mainWebHost = JMJSONDecode.string(in: container, forKey: .mainWebHost)
+        self.appShunts = JMJSONDecode.lossyArray(JMImageShunt.self, in: container, forKey: .appShunts) ?? []
     }
 }
 

@@ -51,6 +51,32 @@ private actor MockHTTPTransport: JMHTTPTransport {
     }
 }
 
+private actor MockMetricsHTTPTransport: JMHTTPTransport {
+    typealias MetricsHandler = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse, JMHTTPMetrics?)
+
+    private var recordedRequests: [URLRequest] = []
+    private var handler: MetricsHandler
+
+    init(handler: @escaping MetricsHandler) {
+        self.handler = handler
+    }
+
+    func requests() -> [URLRequest] {
+        recordedRequests
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let (data, response, _) = try await dataWithMetrics(for: request)
+        return (data, response)
+    }
+
+    func dataWithMetrics(for request: URLRequest) async throws -> (Data, HTTPURLResponse, JMHTTPMetrics?) {
+        recordedRequests.append(request)
+        let currentHandler = handler
+        return try await currentHandler(request)
+    }
+}
+
 final class JMDomainManagerTests: XCTestCase {
     private var suiteName: String!
 
@@ -1061,5 +1087,737 @@ final class JMDomainManagerTests: XCTestCase {
         XCTAssertEqual(registered, "cdn-proto.example.com")
         let current = await manager.currentImageDomain()
         XCTAssertEqual(current, "cdn-proto.example.com")
+    }
+
+    // MARK: - Plan B: Metrics, Throughput Ranking, Health Backoff, Custom Domains, Hedging & Warmup
+
+    func testMeasureApiAndImageDomainsPopulateMetricsHeadersAndThroughputFirstWithLatencyFallback() async throws {
+        let fixedTimestamp = 1_763_812_800
+        let fixedDate = Date(timeIntervalSince1970: TimeInterval(fixedTimestamp))
+        let healthyChapter = try Self.encryptChapterProbeEnvelope(
+            images: ["00001.webp", "00002.webp"],
+            timestamp: fixedTimestamp
+        )
+
+        var largeJPEG = Data([0xFF, 0xD8, 0xFF, 0xE0])
+        largeJPEG.append(Data(repeating: 0xAB, count: 64 * 1024 - 4))
+        let payload64KB = largeJPEG
+
+        let d0 = JMConstants.builtinApiDomains[0]
+        let d1 = JMConstants.builtinApiDomains[1]
+        let img0 = JMConstants.builtinImageDomains[0]
+        let img1 = JMConstants.builtinImageDomains[1]
+
+        let metricsTransport = MockMetricsHTTPTransport { request in
+            let host = request.url?.host ?? ""
+            let path = request.url?.path ?? ""
+            if path == "/chapter" {
+                switch host {
+                case d0:
+                    let metrics = JMHTTPMetrics(
+                        connectMs: 120.0,
+                        ttfbMs: 85.0,
+                        totalMs: 210.0,
+                        networkProtocol: "h2",
+                        isReusedConnection: false
+                    )
+                    return (healthyChapter, Self.makeResponse(url: request.url!, statusCode: 200), metrics)
+                case d1:
+                    // Even with longer wall-clock delay, smaller ttfbMs from metrics must win.
+                    try await Task.sleep(for: .milliseconds(15))
+                    let metrics = JMHTTPMetrics(
+                        connectMs: 0.0,
+                        ttfbMs: 25.0,
+                        totalMs: 30.0,
+                        networkProtocol: "h3",
+                        isReusedConnection: true
+                    )
+                    return (healthyChapter, Self.makeResponse(url: request.url!, statusCode: 200), metrics)
+                default:
+                    return (Data(), Self.makeResponse(url: request.url!, statusCode: 503), nil)
+                }
+            } else {
+                switch host {
+                case img0:
+                    // Lower TTFB (15ms), but slow total transfer (postConnect = 400ms -> 160 KB/s).
+                    let metrics = JMHTTPMetrics(
+                        connectMs: 20.0,
+                        ttfbMs: 15.0,
+                        totalMs: 420.0,
+                        networkProtocol: "h2",
+                        isReusedConnection: false
+                    )
+                    return (payload64KB, Self.makeResponse(url: request.url!, statusCode: 200), metrics)
+                case img1:
+                    // Higher TTFB (40ms), but much higher throughput (postConnect = 50ms -> 1280 KB/s).
+                    let metrics = JMHTTPMetrics(
+                        connectMs: 0.0,
+                        ttfbMs: 40.0,
+                        totalMs: 50.0,
+                        networkProtocol: "h3",
+                        isReusedConnection: true
+                    )
+                    return (payload64KB, Self.makeResponse(url: request.url!, statusCode: 200), metrics)
+                default:
+                    return (Data(), Self.makeResponse(url: request.url!, statusCode: 503), nil)
+                }
+            }
+        }
+
+        let manager = JMDomainManager(
+            transport: metricsTransport,
+            userDefaultsSuiteName: suiteName,
+            now: { fixedDate }
+        )
+
+        // Verify imageHeaders includes identity Accept-Encoding.
+        let imageHeaders = await manager.imageHeaders()
+        XCTAssertEqual(imageHeaders["Accept-Encoding"], JMConstants.imageAcceptEncoding)
+
+        // 1. API probe populates JMDomainLatency metrics fields and sorts by TTFB.
+        let apiResults = await manager.measureApiDomains(timeout: 5.0)
+        XCTAssertEqual(apiResults.count, JMConstants.builtinApiDomains.count)
+        XCTAssertEqual(apiResults[0].domain, d1)
+        XCTAssertTrue(apiResults[0].isReachable)
+        XCTAssertEqual(apiResults[0].latencyMs, 25.0)
+        XCTAssertEqual(apiResults[0].connectMs, 0.0)
+        XCTAssertEqual(apiResults[0].ttfbMs, 25.0)
+        XCTAssertNil(apiResults[0].throughputKBps)
+        XCTAssertEqual(apiResults[0].networkProtocol, "h3")
+        XCTAssertTrue(apiResults[0].isReusedConnection)
+
+        XCTAssertEqual(apiResults[1].domain, d0)
+        XCTAssertTrue(apiResults[1].isReachable)
+        XCTAssertEqual(apiResults[1].latencyMs, 85.0)
+        XCTAssertEqual(apiResults[1].connectMs, 120.0)
+        XCTAssertEqual(apiResults[1].ttfbMs, 85.0)
+        XCTAssertNil(apiResults[1].throughputKBps)
+        XCTAssertEqual(apiResults[1].networkProtocol, "h2")
+        XCTAssertFalse(apiResults[1].isReusedConnection)
+
+        for unreachable in apiResults.dropFirst(2) {
+            XCTAssertFalse(unreachable.isReachable)
+            XCTAssertNil(unreachable.connectMs)
+            XCTAssertNil(unreachable.ttfbMs)
+            XCTAssertNil(unreachable.networkProtocol)
+            XCTAssertFalse(unreachable.isReusedConnection)
+        }
+
+        // 2. Image probe disables cookies, sends Accept-Encoding: identity, populates metrics,
+        //    and ranks by throughput first over lower TTFB.
+        let imageResults = await manager.measureImageDomains(timeout: 5.0)
+        XCTAssertEqual(imageResults.count, JMConstants.builtinImageDomains.count)
+        XCTAssertEqual(imageResults[0].domain, img1)
+        XCTAssertTrue(imageResults[0].isReachable)
+        XCTAssertEqual(imageResults[0].connectMs, 0.0)
+        XCTAssertEqual(imageResults[0].ttfbMs, 40.0)
+        XCTAssertEqual(imageResults[0].latencyMs, 40.0)
+        XCTAssertEqual(imageResults[0].networkProtocol, "h3")
+        XCTAssertTrue(imageResults[0].isReusedConnection)
+        XCTAssertEqual(try XCTUnwrap(imageResults[0].throughputKBps), 1280.0, accuracy: 0.1)
+
+        XCTAssertEqual(imageResults[1].domain, img0)
+        XCTAssertTrue(imageResults[1].isReachable)
+        XCTAssertEqual(imageResults[1].connectMs, 20.0)
+        XCTAssertEqual(imageResults[1].ttfbMs, 15.0)
+        XCTAssertEqual(imageResults[1].latencyMs, 15.0)
+        XCTAssertEqual(imageResults[1].networkProtocol, "h2")
+        XCTAssertFalse(imageResults[1].isReusedConnection)
+        XCTAssertEqual(try XCTUnwrap(imageResults[1].throughputKBps), 160.0, accuracy: 0.1)
+
+        let activeImg = await manager.currentImageDomain()
+        XCTAssertEqual(activeImg, img1)
+
+        let recordedRequests = await metricsTransport.requests()
+        let apiProbeRequests = recordedRequests.filter { $0.url?.path == "/chapter" }
+        let imageProbeRequests = recordedRequests.filter { $0.url?.path == "/media/albums/1203553_3x4.jpg" }
+        XCTAssertEqual(apiProbeRequests.count, JMConstants.builtinApiDomains.count)
+        XCTAssertEqual(imageProbeRequests.count, JMConstants.builtinImageDomains.count)
+        for req in apiProbeRequests {
+            XCTAssertFalse(req.httpShouldHandleCookies)
+            XCTAssertEqual(req.cachePolicy, .reloadIgnoringLocalCacheData)
+            XCTAssertEqual(req.value(forHTTPHeaderField: "Accept-Encoding"), JMConstants.apiAcceptEncoding)
+        }
+        for req in imageProbeRequests {
+            XCTAssertFalse(req.httpShouldHandleCookies)
+            XCTAssertEqual(req.cachePolicy, .reloadIgnoringLocalCacheData)
+            XCTAssertEqual(req.value(forHTTPHeaderField: "Accept-Encoding"), JMConstants.imageAcceptEncoding)
+        }
+
+        // 3. Mock transport without metrics and < 1KB payload falls back to wall-clock latency ranking.
+        let fallbackSuite = "test.\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults(suiteName: fallbackSuite)?.removePersistentDomain(forName: fallbackSuite)
+        }
+        let tinyJPEG = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+        let mockTransport = MockHTTPTransport { request in
+            let host = request.url?.host ?? ""
+            switch host {
+            case img0:
+                try await Task.sleep(for: .milliseconds(45))
+                return (tinyJPEG, Self.makeResponse(url: request.url!, statusCode: 200))
+            case img1:
+                try await Task.sleep(for: .milliseconds(5))
+                return (tinyJPEG, Self.makeResponse(url: request.url!, statusCode: 200))
+            default:
+                return (Data(), Self.makeResponse(url: request.url!, statusCode: 503))
+            }
+        }
+        let fallbackManager = JMDomainManager(transport: mockTransport, userDefaultsSuiteName: fallbackSuite)
+        let fallbackResults = await fallbackManager.measureImageDomains(timeout: 5.0)
+        XCTAssertEqual(fallbackResults[0].domain, img1)
+        XCTAssertEqual(fallbackResults[1].domain, img0)
+        XCTAssertNil(fallbackResults[0].throughputKBps)
+        XCTAssertNil(fallbackResults[1].throughputKBps)
+        XCTAssertLessThan(try XCTUnwrap(fallbackResults[0].latencyMs), try XCTUnwrap(fallbackResults[1].latencyMs))
+    }
+
+    func testApiAndImageBackoffDemotionExponentialCapRecoveryAndClears() async throws {
+        let clock = TestClock()
+        let tinyJPEG = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+
+        let transport = MockHTTPTransport { request in
+            let path = request.url?.path ?? ""
+            if path == "/chapter" {
+                let ts = Int(clock.now().timeIntervalSince1970)
+                let payload = try Self.encryptChapterProbeEnvelope(images: ["00001.webp"], timestamp: ts)
+                return (payload, Self.makeResponse(url: request.url!, statusCode: 200))
+            }
+            return (tinyJPEG, Self.makeResponse(url: request.url!, statusCode: 200))
+        }
+
+        let manager = JMDomainManager(
+            transport: transport,
+            userDefaultsSuiteName: suiteName,
+            now: { clock.now() }
+        )
+
+        let d0 = JMConstants.builtinApiDomains[0]
+        let d1 = JMConstants.builtinApiDomains[1]
+        let d2 = JMConstants.builtinApiDomains[2]
+        let d3 = JMConstants.builtinApiDomains[3]
+
+        // Non-failover HTTP 400 does not trigger API backoff.
+        _ = await manager.reportApiFailure(failedDomain: d0, statusCode: 400)
+        let noBackoff400 = await manager.apiDomainBackoffUntil(d0)
+        XCTAssertNil(noBackoff400)
+
+        // Exponential backoff progression: 30s -> 60s -> 120s -> 240s -> cap 300s -> cap 300s.
+        let t0 = clock.now()
+        let expectedDelays: [TimeInterval] = [30, 60, 120, 240, 300, 300]
+        for expectedDelay in expectedDelays {
+            _ = await manager.reportApiFailure(failedDomain: d0, statusCode: 520)
+            let until = await manager.apiDomainBackoffUntil(d0)
+            XCTAssertEqual(until, t0.addingTimeInterval(expectedDelay))
+        }
+
+        // Backed-off host is demoted behind healthy hosts in candidateApiDomains().
+        let candidatesAfterD0Fail = await manager.candidateApiDomains()
+        XCTAssertEqual(candidatesAfterD0Fail.last, d0)
+        XCTAssertEqual(candidatesAfterD0Fail.first, d1)
+
+        // Back off remaining hosts: d1 at t0 + 10s (until t0 + 40s), d2 & d3 at t0 + 20s (until t0 + 50s).
+        // After d3 fails, activeApiDomain wraps to d0 (still backed off until t0 + 300s).
+        clock.advance(by: 10)
+        _ = await manager.reportApiFailure(failedDomain: d1, statusCode: 503)
+        clock.advance(by: 10)
+        _ = await manager.reportApiFailure(failedDomain: d2, statusCode: 503)
+        _ = await manager.reportApiFailure(failedDomain: d3, statusCode: 503)
+
+        // When ALL API hosts are backed off, candidateApiDomains() still falls back to the full pool.
+        let activeWhileAllBackedOff = await manager.currentApiDomain()
+        XCTAssertEqual(activeWhileAllBackedOff, d0)
+        let allBackedOffCandidates = await manager.candidateApiDomains()
+        XCTAssertEqual(allBackedOffCandidates.count, JMConstants.builtinApiDomains.count)
+        XCTAssertEqual(Set(allBackedOffCandidates), Set(JMConstants.builtinApiDomains))
+        XCTAssertEqual(allBackedOffCandidates.first, d0)
+
+        // At t0 + 45s, non-active d1's backoff (t0 + 40s) has expired while active d0 (t0 + 300s)
+        // and d2/d3 (t0 + 50s) remain backed off.
+        clock.advance(by: 25)
+        let d1AfterExpiry = await manager.apiDomainBackoffUntil(d1)
+        let d0StillBackedOff = await manager.apiDomainBackoffUntil(d0)
+        XCTAssertNil(d1AfterExpiry)
+        XCTAssertNotNil(d0StillBackedOff)
+
+        let candidatesAfterExpiry = await manager.candidateApiDomains()
+        XCTAssertEqual(
+            candidatesAfterExpiry.first,
+            d1,
+            "Recovered host must leapfrog still-backed-off active host"
+        )
+
+        // Verify backoff clears via reportApiSuccess, selectApiDomain, and reachable measureApiDomains.
+        await manager.reportApiSuccess(d0)
+        let d0AfterSuccess = await manager.apiDomainBackoffUntil(d0)
+        XCTAssertNil(d0AfterSuccess)
+
+        await manager.selectApiDomain(d2)
+        let d2AfterSelect = await manager.apiDomainBackoffUntil(d2)
+        XCTAssertNil(d2AfterSelect)
+
+        let d3BeforeProbe = await manager.apiDomainBackoffUntil(d3)
+        XCTAssertNotNil(d3BeforeProbe)
+        _ = await manager.measureApiDomains(timeout: 5.0)
+        let d3AfterProbe = await manager.apiDomainBackoffUntil(d3)
+        XCTAssertNil(d3AfterProbe)
+
+        // Image domain backoff: 404 does not back off; exponential cap; demotion; all-backed-off fallback; recovery; clears.
+        let imgDomains = await manager.imageDomains()
+        let img0 = imgDomains[0]
+        let img1 = imgDomains[1]
+        let img2 = imgDomains[2]
+        let img3 = imgDomains[3]
+
+        _ = await manager.reportImageFailure(failedDomain: img0, statusCode: 404)
+        let imgNoBackoff404 = await manager.imageDomainBackoffUntil(img0)
+        XCTAssertNil(imgNoBackoff404)
+
+        let imgBaseTime = clock.now()
+        _ = await manager.reportImageFailure(failedDomain: img0, statusCode: 520)
+        let imgFirstBackoff = await manager.imageDomainBackoffUntil(img0)
+        XCTAssertEqual(imgFirstBackoff, imgBaseTime.addingTimeInterval(30))
+
+        _ = await manager.reportImageFailure(failedDomain: img0, statusCode: 520)
+        let imgSecondBackoff = await manager.imageDomainBackoffUntil(img0)
+        XCTAssertEqual(imgSecondBackoff, imgBaseTime.addingTimeInterval(60))
+
+        let imgCandidatesDemoted = await manager.candidateImageDomains()
+        XCTAssertEqual(imgCandidatesDemoted.last, img0)
+        XCTAssertEqual(imgCandidatesDemoted.first, img1)
+
+        // Back off img1 at +10s (until +40s), then remaining image domains at +20s (until +50s),
+        // wrapping activeImageDomain back to img0 (backed off until +60s).
+        clock.advance(by: 10)
+        _ = await manager.reportImageFailure(failedDomain: img1, statusCode: 503)
+        clock.advance(by: 10)
+        for domain in imgDomains where domain != img0 && domain != img1 {
+            _ = await manager.reportImageFailure(failedDomain: domain, statusCode: 503)
+        }
+        let activeImgWhileAllBackedOff = await manager.currentImageDomain()
+        XCTAssertEqual(activeImgWhileAllBackedOff, img0)
+        let allImgBackedOff = await manager.candidateImageDomains()
+        XCTAssertEqual(allImgBackedOff.count, imgDomains.count)
+        XCTAssertEqual(Set(allImgBackedOff), Set(imgDomains))
+
+        // At imgBaseTime + 45s, non-active img1 recovers ahead of still-backed-off active img0 and img2..img9.
+        clock.advance(by: 25)
+        let img1Recovered = await manager.imageDomainBackoffUntil(img1)
+        let img0StillBackedOff = await manager.imageDomainBackoffUntil(img0)
+        XCTAssertNil(img1Recovered)
+        XCTAssertNotNil(img0StillBackedOff)
+        let imgCandidatesRecovered = await manager.candidateImageDomains()
+        XCTAssertEqual(imgCandidatesRecovered.first, img1)
+
+        // Verify image backoff clears via reportImageSuccess, selectImageDomain, and reachable measureImageDomains.
+        await manager.reportImageSuccess(img0)
+        let img0AfterSuccess = await manager.imageDomainBackoffUntil(img0)
+        XCTAssertNil(img0AfterSuccess)
+
+        await manager.selectImageDomain(img2)
+        let img2AfterSelect = await manager.imageDomainBackoffUntil(img2)
+        XCTAssertNil(img2AfterSelect)
+
+        let img3BeforeProbe = await manager.imageDomainBackoffUntil(img3)
+        XCTAssertNotNil(img3BeforeProbe)
+        _ = await manager.measureImageDomains(timeout: 5.0)
+        let img3AfterProbe = await manager.imageDomainBackoffUntil(img3)
+        XCTAssertNil(img3AfterProbe)
+    }
+
+    func testCustomApiAndImageDomainsValidationPersistenceRefreshSurvivalAndActiveRemovalFallback() async throws {
+        let remotePayload = try Self.encryptDomainPayload(servers: ["api-remote-fresh.example.com"])
+        let transport = MockHTTPTransport { request in
+            (remotePayload, Self.makeResponse(url: request.url!, statusCode: 200))
+        }
+        let manager = JMDomainManager(transport: transport, userDefaultsSuiteName: suiteName)
+
+        // Invalid custom API & image domains (including malformed/negative ports, non-HTTP schemes, and invalid DNS labels) must be rejected without crashing.
+        let invalidInputs = [
+            "",
+            "   ",
+            "no-dot-host",
+            "bad host.example.com",
+            "user@api.example.com",
+            "bad..example.com",
+            ".leading.example.com",
+            "trailing.example.com.",
+            "api.example.com:99999",
+            "api.example.com:-1",
+            "api.example.com:0",
+            "api.example.com:+443",
+            "api.example.com:0443",
+            "api.example.com:abc",
+            "api.example.com:",
+            "api.example.com:80:443",
+            "my.scheme://api.example.com",
+            "-bad.example.com",
+            "bad-.example.com",
+            "bad!host$.example.com",
+            "123.456.789.0"
+        ]
+        for invalid in invalidInputs {
+            let apiAdded = await manager.addCustomApiDomain(invalid)
+            let imgAdded = await manager.addCustomImageDomain(invalid)
+            XCTAssertNil(apiAdded, "Expected invalid API domain '\(invalid)' to be rejected")
+            XCTAssertNil(imgAdded, "Expected invalid image domain '\(invalid)' to be rejected")
+        }
+
+        // Direct apiURL construction with negative/malformed ports must throw cleanly rather than crashing URLComponents.port.
+        for badHost in ["api.example.com:-1", "api.example.com:0", "api.example.com:+443", "api.example.com:abc"] {
+            do {
+                _ = try await manager.apiURL(path: "/setting", domain: badHost)
+                XCTFail("Expected invalidURL error for malformed host '\(badHost)'")
+            } catch {
+                // Expected JMApiError.invalidURL
+            }
+        }
+
+        // Valid API custom domains normalize, deduplicate, and persist across reloads.
+        let apiCustom1 = await manager.addCustomApiDomain("  https://API-CUSTOM-1.EXAMPLE.COM/path?x=1  ")
+        XCTAssertEqual(apiCustom1, "api-custom-1.example.com")
+        let apiCustom1Dup = await manager.addCustomApiDomain("api-custom-1.example.com")
+        XCTAssertEqual(apiCustom1Dup, "api-custom-1.example.com")
+        let apiCustom2 = await manager.addCustomApiDomain("api-custom-2.example.com:8443")
+        XCTAssertEqual(apiCustom2, "api-custom-2.example.com:8443")
+
+        let customApiList = await manager.customApiDomains()
+        XCTAssertEqual(customApiList, ["api-custom-1.example.com", "api-custom-2.example.com:8443"])
+
+        // Select custom API domain as active, then force remote refresh: custom domains must survive
+        // and active custom API domain must remain active.
+        await manager.selectApiDomain("api-custom-1.example.com")
+        let refreshedPool = await manager.refreshApiDomains(force: true)
+        XCTAssertTrue(refreshedPool.contains("api-remote-fresh.example.com"))
+        XCTAssertTrue(refreshedPool.contains("api-custom-1.example.com"))
+        XCTAssertTrue(refreshedPool.contains("api-custom-2.example.com:8443"))
+        let activeAfterRefresh = await manager.currentApiDomain()
+        XCTAssertEqual(activeAfterRefresh, "api-custom-1.example.com")
+
+        // Persistence across fresh JMDomainManager instance.
+        let reloaded1 = JMDomainManager(transport: transport, userDefaultsSuiteName: suiteName)
+        let reloadedCustomApi = await reloaded1.customApiDomains()
+        let reloadedActiveApi = await reloaded1.currentApiDomain()
+        XCTAssertEqual(reloadedCustomApi, ["api-custom-1.example.com", "api-custom-2.example.com:8443"])
+        XCTAssertEqual(reloadedActiveApi, "api-custom-1.example.com")
+
+        // Removing the active custom API domain falls back cleanly to a remaining domain.
+        await reloaded1.removeCustomApiDomain("https://API-CUSTOM-1.EXAMPLE.COM/")
+        let remainingCustomApi = await reloaded1.customApiDomains()
+        let remainingApiPool = await reloaded1.apiDomains()
+        let fallbackActiveApi = await reloaded1.currentApiDomain()
+        XCTAssertEqual(remainingCustomApi, ["api-custom-2.example.com:8443"])
+        XCTAssertFalse(remainingApiPool.contains("api-custom-1.example.com"))
+        XCTAssertNotEqual(fallbackActiveApi, "api-custom-1.example.com")
+        XCTAssertTrue(remainingApiPool.contains(fallbackActiveApi))
+
+        // Adding and removing an actively selected builtin API domain as custom keeps it in apiPool AND active.
+        let builtinApi1 = JMConstants.builtinApiDomains[1]
+        await reloaded1.selectApiDomain(builtinApi1)
+        _ = await reloaded1.addCustomApiDomain(builtinApi1)
+        await reloaded1.removeCustomApiDomain(builtinApi1)
+        let poolAfterBuiltinCustomRemoval = await reloaded1.apiDomains()
+        let activeAfterBuiltinApiCustomRemoval = await reloaded1.currentApiDomain()
+        XCTAssertTrue(poolAfterBuiltinCustomRemoval.contains(builtinApi1))
+        XCTAssertEqual(activeAfterBuiltinApiCustomRemoval, builtinApi1)
+
+        // Adding and removing an explicitly selected builtin image CDN as custom keeps it active & explicit.
+        let builtinImg2 = JMConstants.builtinImageDomains[2]
+        await reloaded1.selectImageDomain(builtinImg2)
+        _ = await reloaded1.addCustomImageDomain(builtinImg2)
+        await reloaded1.removeCustomImageDomain(builtinImg2)
+        let imgPoolAfterBuiltinCustomRemoval = await reloaded1.imageDomains()
+        let activeAfterBuiltinImgCustomRemoval = await reloaded1.currentImageDomain()
+        let explicitAfterBuiltinImgCustomRemoval = await reloaded1.isImageDomainExplicitlySelected()
+        XCTAssertTrue(imgPoolAfterBuiltinCustomRemoval.contains(builtinImg2))
+        XCTAssertEqual(activeAfterBuiltinImgCustomRemoval, builtinImg2)
+        XCTAssertTrue(explicitAfterBuiltinImgCustomRemoval)
+
+        // Valid custom image domains normalize, deduplicate, persist, and fall back on active removal.
+        let imgCustom = await reloaded1.addCustomImageDomain("https://CDN-CUSTOM-A.EXAMPLE.COM/media")
+        XCTAssertEqual(imgCustom, "cdn-custom-a.example.com")
+        _ = await reloaded1.addCustomImageDomain("cdn-custom-a.example.com")
+        let customImgList = await reloaded1.customImageDomains()
+        XCTAssertEqual(customImgList, ["cdn-custom-a.example.com"])
+
+        await reloaded1.selectImageDomain("cdn-custom-a.example.com")
+        let reloaded2 = JMDomainManager(transport: transport, userDefaultsSuiteName: suiteName)
+        let persistedCustomImg = await reloaded2.customImageDomains()
+        let persistedActiveImg = await reloaded2.currentImageDomain()
+        let persistedExplicitImg = await reloaded2.isImageDomainExplicitlySelected()
+        XCTAssertEqual(persistedCustomImg, ["cdn-custom-a.example.com"])
+        XCTAssertEqual(persistedActiveImg, "cdn-custom-a.example.com")
+        XCTAssertTrue(persistedExplicitImg)
+
+        await reloaded2.removeCustomImageDomain("cdn-custom-a.example.com")
+        let afterRemoveCustomImg = await reloaded2.customImageDomains()
+        let afterRemoveImgPool = await reloaded2.imageDomains()
+        let fallbackActiveImg = await reloaded2.currentImageDomain()
+        let explicitAfterRemove = await reloaded2.isImageDomainExplicitlySelected()
+        XCTAssertTrue(afterRemoveCustomImg.isEmpty)
+        XCTAssertFalse(afterRemoveImgPool.contains("cdn-custom-a.example.com"))
+        XCTAssertNotEqual(fallbackActiveImg, "cdn-custom-a.example.com")
+        XCTAssertTrue(afterRemoveImgPool.contains(fallbackActiveImg))
+        XCTAssertFalse(explicitAfterRemove)
+    }
+
+    func testRegisterDiscoveredImageHostsDeduplicatesAndPreservesActiveSelection() async {
+        let transport = MockHTTPTransport { request in
+            (Data(), Self.makeResponse(url: request.url!, statusCode: 404))
+        }
+        let manager = JMDomainManager(transport: transport, userDefaultsSuiteName: suiteName)
+
+        let emptyResult = await manager.registerDiscoveredImageHosts(["", "   "])
+        XCTAssertEqual(emptyResult, [])
+
+        // Default active host is preserved and newly discovered hosts are deduplicated & inserted after it.
+        let initialActive = await manager.currentImageDomain()
+        let firstDiscovered = await manager.registerDiscoveredImageHosts([
+            "https://CDN-SHUNT-A.EXAMPLE.COM/",
+            "cdn-shunt-b.example.com",
+            "CDN-SHUNT-A.EXAMPLE.COM",
+            "   ",
+            initialActive
+        ])
+        XCTAssertEqual(
+            firstDiscovered,
+            ["cdn-shunt-a.example.com", "cdn-shunt-b.example.com", initialActive]
+        )
+        let activeAfterFirst = await manager.currentImageDomain()
+        let poolAfterFirst = await manager.imageDomains()
+        XCTAssertEqual(activeAfterFirst, initialActive)
+        XCTAssertEqual(poolAfterFirst.filter { $0 == "cdn-shunt-a.example.com" }.count, 1)
+        XCTAssertEqual(poolAfterFirst.filter { $0 == "cdn-shunt-b.example.com" }.count, 1)
+        XCTAssertEqual(poolAfterFirst[1], "cdn-shunt-a.example.com")
+        XCTAssertEqual(poolAfterFirst[2], "cdn-shunt-b.example.com")
+
+        // Explicit active selection is also preserved when more hosts are discovered later.
+        let explicitChoice = JMConstants.builtinImageDomains[2]
+        await manager.selectImageDomain(explicitChoice)
+        _ = await manager.registerDiscoveredImageHosts([
+            "https://cdn-shunt-c.example.com/media",
+            "cdn-shunt-a.example.com"
+        ])
+        let activeAfterExplicit = await manager.currentImageDomain()
+        let explicitFlag = await manager.isImageDomainExplicitlySelected()
+        let poolAfterExplicit = await manager.imageDomains()
+        XCTAssertEqual(activeAfterExplicit, explicitChoice)
+        XCTAssertTrue(explicitFlag)
+        XCTAssertEqual(poolAfterExplicit.filter { $0 == "cdn-shunt-c.example.com" }.count, 1)
+        XCTAssertEqual(poolAfterExplicit.filter { $0 == "cdn-shunt-a.example.com" }.count, 1)
+
+        // Discovered hosts persist across reload.
+        let reloaded = JMDomainManager(transport: transport, userDefaultsSuiteName: suiteName)
+        let reloadedActive = await reloaded.currentImageDomain()
+        let reloadedPool = await reloaded.imageDomains()
+        XCTAssertEqual(reloadedActive, explicitChoice)
+        XCTAssertTrue(reloadedPool.contains("cdn-shunt-a.example.com"))
+        XCTAssertTrue(reloadedPool.contains("cdn-shunt-b.example.com"))
+        XCTAssertTrue(reloadedPool.contains("cdn-shunt-c.example.com"))
+    }
+
+    func testRefreshApiDomainsStaggeredHedgingFastPrimaryVsStalledPrimary() async throws {
+        let serverURLs = [
+            "https://svr1.hedge.test/newsvr-2025.txt",
+            "https://svr2.hedge.test/newsvr-2025.txt",
+            "https://svr3.hedge.test/newsvr-2025.txt"
+        ]
+        let primaryPayload = try Self.encryptDomainPayload(servers: ["api-primary-fast.example.com"])
+        let hedgeWinnerPayload = try Self.encryptDomainPayload(servers: ["api-hedged-winner.example.com"])
+
+        // 1. Fast primary returns immediately: must hit ONLY 1 domain server URL without launching hedges.
+        let fastTransport = MockHTTPTransport { request in
+            let urlString = request.url?.absoluteString ?? ""
+            if urlString == serverURLs[0] {
+                return (primaryPayload, Self.makeResponse(url: request.url!, statusCode: 200))
+            }
+            XCTFail("Fast primary should not trigger secondary domain server: \(urlString)")
+            return (Data(), Self.makeResponse(url: request.url!, statusCode: 500))
+        }
+        let fastManager = JMDomainManager(
+            transport: fastTransport,
+            userDefaultsSuiteName: suiteName,
+            domainServerURLs: serverURLs
+        )
+        let fastDomains = await fastManager.refreshApiDomains(force: true)
+        XCTAssertEqual(fastDomains.first, "api-primary-fast.example.com")
+        let fastCount = await fastTransport.requestCount()
+        XCTAssertEqual(fastCount, 1)
+
+        // 2. Stalled primary triggers concurrent hedge fallback after 400ms and picks first valid response.
+        let hedgeSuite = "test.\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults(suiteName: hedgeSuite)?.removePersistentDomain(forName: hedgeSuite)
+        }
+        let stalledTransport = MockHTTPTransport { request in
+            let urlString = request.url?.absoluteString ?? ""
+            switch urlString {
+            case serverURLs[0]:
+                // Stalls well beyond hedge delay; must be cancelled once fallback succeeds.
+                try await Task.sleep(for: .seconds(5))
+                return (primaryPayload, Self.makeResponse(url: request.url!, statusCode: 200))
+            case serverURLs[1]:
+                return (Data("not-valid-cipher".utf8), Self.makeResponse(url: request.url!, statusCode: 200))
+            case serverURLs[2]:
+                try await Task.sleep(for: .milliseconds(15))
+                return (hedgeWinnerPayload, Self.makeResponse(url: request.url!, statusCode: 200))
+            default:
+                return (Data(), Self.makeResponse(url: request.url!, statusCode: 500))
+            }
+        }
+        let hedgeManager = JMDomainManager(
+            transport: stalledTransport,
+            userDefaultsSuiteName: hedgeSuite,
+            domainServerURLs: serverURLs
+        )
+        let start = ContinuousClock.now
+        let hedgedDomains = await hedgeManager.refreshApiDomains(force: true)
+        let elapsed = start.duration(to: ContinuousClock.now)
+
+        XCTAssertEqual(hedgedDomains.first, "api-hedged-winner.example.com")
+        XCTAssertLessThan(elapsed, .seconds(2), "Staggered hedge must finish promptly instead of waiting 5s for stalled primary")
+        let requestedURLs = Set((await stalledTransport.requests()).compactMap { $0.url?.absoluteString })
+        XCTAssertEqual(requestedURLs, Set(serverURLs))
+    }
+
+    func testWarmUpActiveConnectionsSendsHeadRequestsWithoutCookies() async throws {
+        let fixedTimestamp = 1_763_812_800
+        let fixedDate = Date(timeIntervalSince1970: TimeInterval(fixedTimestamp))
+        let transport = MockHTTPTransport { request in
+            if request.url?.host == "cdn-warm.example.com" {
+                throw URLError(.timedOut)
+            }
+            return (Data(), Self.makeResponse(url: request.url!, statusCode: 200))
+        }
+        let manager = JMDomainManager(
+            transport: transport,
+            userDefaultsSuiteName: suiteName,
+            now: { fixedDate }
+        )
+        await manager.selectApiDomain("api-warm.example.com")
+        await manager.selectImageDomain("cdn-warm.example.com")
+
+        await manager.warmUpActiveConnections(timeout: 3.5)
+
+        let requests = await transport.requests()
+        XCTAssertEqual(requests.count, 2)
+
+        let apiReq = try XCTUnwrap(requests.first { $0.url?.host == "api-warm.example.com" })
+        XCTAssertEqual(apiReq.httpMethod, "HEAD")
+        XCTAssertEqual(apiReq.url?.path, "/setting")
+        XCTAssertFalse(apiReq.httpShouldHandleCookies)
+        XCTAssertEqual(apiReq.timeoutInterval, 3.5)
+        XCTAssertEqual(apiReq.value(forHTTPHeaderField: "token"), JMCrypto.token(timestamp: fixedTimestamp))
+        XCTAssertEqual(apiReq.value(forHTTPHeaderField: "tokenparam"), JMCrypto.tokenParam(timestamp: fixedTimestamp))
+        XCTAssertEqual(apiReq.value(forHTTPHeaderField: "Accept-Encoding"), JMConstants.apiAcceptEncoding)
+        XCTAssertEqual(apiReq.value(forHTTPHeaderField: "User-Agent"), JMConstants.userAgent)
+
+        let imgReq = try XCTUnwrap(requests.first { $0.url?.host == "cdn-warm.example.com" })
+        XCTAssertEqual(imgReq.httpMethod, "HEAD")
+        XCTAssertEqual(imgReq.url?.path, "/media/albums/1203553_3x4.jpg")
+        XCTAssertFalse(imgReq.httpShouldHandleCookies)
+        XCTAssertEqual(imgReq.timeoutInterval, 3.5)
+        XCTAssertEqual(imgReq.value(forHTTPHeaderField: "Accept-Encoding"), JMConstants.imageAcceptEncoding)
+        XCTAssertEqual(imgReq.value(forHTTPHeaderField: "Referer"), "https://api-warm.example.com")
+        XCTAssertEqual(imgReq.value(forHTTPHeaderField: "X-Requested-With"), JMConstants.imageRequestedWith)
+    }
+
+    func testMeasureImageDomainsMixedThroughputAndNilThroughputStrictWeakOrderingAndAutoSelectFalse() async throws {
+        let fixedTimestamp = 1_763_812_800
+        let fixedDate = Date(timeIntervalSince1970: TimeInterval(fixedTimestamp))
+        let healthyChapter = try Self.encryptChapterProbeEnvelope(
+            images: ["00001.webp"],
+            timestamp: fixedTimestamp
+        )
+
+        var largeJPEG = Data([0xFF, 0xD8, 0xFF, 0xE0])
+        largeJPEG.append(Data(repeating: 0xCD, count: 64 * 1024 - 4))
+        let payload64KB = largeJPEG
+        let tinyJPEG = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+
+        let d0 = JMConstants.builtinApiDomains[0]
+        let d1 = JMConstants.builtinApiDomains[1]
+        let img0 = JMConstants.builtinImageDomains[0]
+        let img1 = JMConstants.builtinImageDomains[1]
+        let img2 = JMConstants.builtinImageDomains[2]
+        let img3 = JMConstants.builtinImageDomains[3]
+
+        let transport = MockMetricsHTTPTransport { request in
+            let host = request.url?.host ?? ""
+            if request.url?.path == "/chapter" {
+                switch host {
+                case d0:
+                    let metrics = JMHTTPMetrics(connectMs: 10, ttfbMs: 90, totalMs: 120, networkProtocol: "h2", isReusedConnection: false)
+                    return (healthyChapter, Self.makeResponse(url: request.url!, statusCode: 200), metrics)
+                case d1:
+                    let metrics = JMHTTPMetrics(connectMs: 0, ttfbMs: 15, totalMs: 25, networkProtocol: "h3", isReusedConnection: true)
+                    return (healthyChapter, Self.makeResponse(url: request.url!, statusCode: 200), metrics)
+                default:
+                    return (Data(), Self.makeResponse(url: request.url!, statusCode: 503), nil)
+                }
+            }
+
+            // Mixed non-nil throughput (img0, img1) and nil throughput (img2, img3) with inverted TTFBs
+            // that previously formed a comparator cycle in sortImageLatencyResults.
+            switch host {
+            case img0:
+                // 160 KB/s, TTFB 50ms
+                let metrics = JMHTTPMetrics(connectMs: 0, ttfbMs: 50, totalMs: 400, networkProtocol: "h2", isReusedConnection: true)
+                return (payload64KB, Self.makeResponse(url: request.url!, statusCode: 200), metrics)
+            case img1:
+                // 1280 KB/s, TTFB 200ms (highest throughput despite highest TTFB)
+                let metrics = JMHTTPMetrics(connectMs: 0, ttfbMs: 200, totalMs: 50, networkProtocol: "h3", isReusedConnection: true)
+                return (payload64KB, Self.makeResponse(url: request.url!, statusCode: 200), metrics)
+            case img2:
+                // nil throughput (< 1KB payload, nil metrics), fast wall-clock ~15ms (< 50ms < 200ms)
+                try await Task.sleep(for: .milliseconds(15))
+                return (tinyJPEG, Self.makeResponse(url: request.url!, statusCode: 200), nil)
+            case img3:
+                // nil throughput, slower wall-clock ~60ms
+                try await Task.sleep(for: .milliseconds(60))
+                return (tinyJPEG, Self.makeResponse(url: request.url!, statusCode: 200), nil)
+            default:
+                return (Data(), Self.makeResponse(url: request.url!, statusCode: 503), nil)
+            }
+        }
+
+        let manager = JMDomainManager(
+            transport: transport,
+            userDefaultsSuiteName: suiteName,
+            now: { fixedDate }
+        )
+
+        // 1. autoSelectFastest: false measures & sorts accurately WITHOUT overwriting current active API/image selection.
+        await manager.selectApiDomain(d0)
+        let apiResultsNoAuto = await manager.measureApiDomains(timeout: 5.0, autoSelectFastest: false)
+        XCTAssertEqual(apiResultsNoAuto[0].domain, d1)
+        XCTAssertEqual(apiResultsNoAuto[1].domain, d0)
+        let apiActiveAfterNoAuto = await manager.currentApiDomain()
+        XCTAssertEqual(apiActiveAfterNoAuto, d0, "autoSelectFastest: false must preserve active API domain")
+
+        await manager.selectImageDomain(img0)
+        let imgResultsNoAuto = await manager.measureImageDomains(timeout: 5.0, autoSelectFastest: false)
+        let reachableDomains = imgResultsNoAuto.prefix(4).map(\.domain)
+        XCTAssertEqual(
+            reachableDomains,
+            [img1, img0, img2, img3],
+            "Finite positive throughput must strictly outrank nil throughput, with nil entries ordered by latency"
+        )
+        XCTAssertEqual(try XCTUnwrap(imgResultsNoAuto[0].throughputKBps), 1280.0, accuracy: 0.1)
+        XCTAssertEqual(try XCTUnwrap(imgResultsNoAuto[1].throughputKBps), 160.0, accuracy: 0.1)
+        XCTAssertNil(imgResultsNoAuto[2].throughputKBps)
+        XCTAssertNil(imgResultsNoAuto[3].throughputKBps)
+        XCTAssertLessThan(
+            try XCTUnwrap(imgResultsNoAuto[2].latencyMs),
+            try XCTUnwrap(imgResultsNoAuto[3].latencyMs)
+        )
+        let imgActiveAfterNoAuto = await manager.currentImageDomain()
+        XCTAssertEqual(imgActiveAfterNoAuto, img0, "autoSelectFastest: false must preserve active image domain")
+
+        // 2. Default autoSelectFastest: true promotes the top-ranked throughput host (img1).
+        let imgResultsAuto = await manager.measureImageDomains(timeout: 5.0)
+        XCTAssertEqual(imgResultsAuto.first?.domain, img1)
+        let imgActiveAfterAuto = await manager.currentImageDomain()
+        XCTAssertEqual(imgActiveAfterAuto, img1)
     }
 }

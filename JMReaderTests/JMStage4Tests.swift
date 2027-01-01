@@ -14,6 +14,15 @@ private struct Stage4RecordedRequest: Sendable {
     let url: URL
     let path: String
     let queryItems: [String: String]
+    let headers: [String: String]
+    let httpShouldHandleCookies: Bool
+
+    func header(_ name: String) -> String? {
+        if let exact = headers[name] {
+            return exact
+        }
+        return headers.first { $0.key.caseInsensitiveCompare(name) == .orderedSame }?.value
+    }
 }
 
 private struct Stage4MockResponse: Sendable {
@@ -68,7 +77,9 @@ private actor Stage4MockTransport: JMHTTPTransport {
         let snapshot = Stage4RecordedRequest(
             url: url,
             path: url.path,
-            queryItems: queryMap
+            queryItems: queryMap,
+            headers: request.allHTTPHeaderFields ?? [:],
+            httpShouldHandleCookies: request.httpShouldHandleCookies
         )
         recordedRequests.append(snapshot)
 
@@ -2239,6 +2250,178 @@ final class JMStage4Tests: XCTestCase {
 
         viewModel.searchQuery = "alpha"
         XCTAssertTrue(viewModel.selectedAlbumIds.isEmpty)
+    }
+
+    func testDownloadManagerImageRequestsDisableCookiesUseIdentityClearBackoffAndSkipOfflineQuarantine() async throws {
+        let ts = fixedTimestamp
+        let fixedDate = Date(timeIntervalSince1970: TimeInterval(ts))
+        let coverJPEG = try makeSolidJPEGData(width: 48, height: 64, color: .systemGreen)
+        let pageJPEG = try makeSolidJPEGData(width: 32, height: 48, color: .systemBlue)
+
+        // 1. Successful cover + page download disables cookies, uses identity Accept-Encoding,
+        //    and clears backoff for the succeeding CDN while leaving other CDNs backed off.
+        let (docsURL1, _) = try makeIsolatedDirectories()
+        let suite1 = "test.JMStage4Tests.planb.success.\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults(suiteName: suite1)?.removePersistentDomain(forName: suite1)
+            UserDefaults.standard.removePersistentDomain(forName: suite1)
+        }
+        let container1 = try ModelContainer(
+            for: DownloadedAlbum.self, DownloadedChapter.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let albumId1 = "910001"
+        let chapterId1 = "910002"
+        let transport1 = Stage4MockTransport { request in
+            if request.path == "/chapter" {
+                let payload: [String: Any] = [
+                    "id": chapterId1,
+                    "name": "第1话",
+                    "series_id": albumId1,
+                    "sort": 1,
+                    "images": ["00001.jpg", "00002.jpg"],
+                    "series": [["id": chapterId1, "sort": 1, "name": "第1话"]]
+                ]
+                return Stage4MockResponse(statusCode: 200, data: try Self.makeEncryptedEnvelope(jsonObject: payload, timestamp: ts))
+            }
+            if request.path == "/chapter_view_template" {
+                return Stage4MockResponse(statusCode: 200, data: Data("<script>var scramble_id = 999999;</script>".utf8))
+            }
+            if request.path == "/media/albums/\(albumId1)_3x4.jpg" {
+                return Stage4MockResponse(statusCode: 200, data: coverJPEG)
+            }
+            if request.path.hasPrefix("/media/photos/") {
+                return Stage4MockResponse(statusCode: 200, data: pageJPEG)
+            }
+            return Stage4MockResponse(statusCode: 404, data: Data())
+        }
+        let domainManager1 = JMDomainManager(
+            transport: transport1,
+            userDefaultsSuiteName: suite1,
+            now: { fixedDate }
+        )
+        let apiClient1 = JMApiClient(
+            domainManager: domainManager1,
+            transport: transport1,
+            appVersion: JMConstants.appVersion,
+            timestampProvider: { ts }
+        )
+        let manager1 = DownloadManager(
+            modelContainer: container1,
+            apiClient: apiClient1,
+            domainManager: domainManager1,
+            transport: transport1,
+            documentsURL: docsURL1,
+            userDefaultsSuiteName: suite1
+        )
+
+        // Back off every image CDN so d0 wraps back to front while all CDNs are backed off.
+        let allCDNs1 = await domainManager1.imageDomains()
+        let d0 = try XCTUnwrap(allCDNs1.first)
+        let d1 = allCDNs1[1]
+        for domain in allCDNs1 {
+            _ = await domainManager1.reportImageFailure(failedDomain: domain, statusCode: 520)
+        }
+        let backoffBeforeD0 = await domainManager1.imageDomainBackoffUntil(d0)
+        let backoffBeforeD1 = await domainManager1.imageDomainBackoffUntil(d1)
+        XCTAssertNotNil(backoffBeforeD0)
+        XCTAssertNotNil(backoffBeforeD1)
+
+        let album1 = JMAlbumDetail(
+            id: albumId1,
+            name: "Plan B Download Headers Test",
+            chapters: [JMChapterSummary(id: chapterId1, sort: 1, name: "第1话")]
+        )
+        _ = try await manager1.enqueue(album: album1, chapters: album1.chapters)
+        await manager1.waitForIdle()
+
+        let requests1 = await transport1.requests()
+        let mediaRequests = requests1.filter {
+            $0.path.hasPrefix("/media/photos/") || $0.path.hasPrefix("/media/albums/")
+        }
+        XCTAssertGreaterThanOrEqual(mediaRequests.count, 3) // 1 cover + 2 pages
+        for req in mediaRequests {
+            XCTAssertFalse(req.httpShouldHandleCookies, "Download image request \(req.url.absoluteString) must disable cookies")
+            XCTAssertEqual(
+                req.header("Accept-Encoding"),
+                JMConstants.imageAcceptEncoding,
+                "Download image request \(req.url.absoluteString) must send identity Accept-Encoding"
+            )
+        }
+
+        let backoffAfterD0 = await domainManager1.imageDomainBackoffUntil(d0)
+        let backoffAfterD1 = await domainManager1.imageDomainBackoffUntil(d1)
+        XCTAssertNil(backoffAfterD0, "Successful CDN download must clear backoff on active CDN")
+        XCTAssertNotNil(backoffAfterD1, "Unused backed-off CDN must remain backed off")
+
+        // 2. Offline URLError.notConnectedToInternet during page download must NOT quarantine image domains.
+        let (docsURL2, _) = try makeIsolatedDirectories()
+        let suite2 = "test.JMStage4Tests.planb.offline.\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults(suiteName: suite2)?.removePersistentDomain(forName: suite2)
+            UserDefaults.standard.removePersistentDomain(forName: suite2)
+        }
+        let container2 = try ModelContainer(
+            for: DownloadedAlbum.self, DownloadedChapter.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+        )
+        let albumId2 = "920001"
+        let chapterId2 = "920002"
+        let transport2 = Stage4MockTransport { request in
+            if request.path == "/chapter" {
+                let payload: [String: Any] = [
+                    "id": chapterId2,
+                    "name": "第1话",
+                    "series_id": albumId2,
+                    "sort": 1,
+                    "images": ["00001.jpg"],
+                    "series": [["id": chapterId2, "sort": 1, "name": "第1话"]]
+                ]
+                return Stage4MockResponse(statusCode: 200, data: try Self.makeEncryptedEnvelope(jsonObject: payload, timestamp: ts))
+            }
+            if request.path == "/chapter_view_template" {
+                return Stage4MockResponse(statusCode: 200, data: Data("<script>var scramble_id = 999999;</script>".utf8))
+            }
+            if request.path.hasPrefix("/media/albums/") || request.path.hasPrefix("/media/photos/") {
+                throw URLError(.notConnectedToInternet)
+            }
+            return Stage4MockResponse(statusCode: 404, data: Data())
+        }
+        let domainManager2 = JMDomainManager(
+            transport: transport2,
+            userDefaultsSuiteName: suite2,
+            now: { fixedDate }
+        )
+        let apiClient2 = JMApiClient(
+            domainManager: domainManager2,
+            transport: transport2,
+            appVersion: JMConstants.appVersion,
+            timestampProvider: { ts }
+        )
+        let manager2 = DownloadManager(
+            modelContainer: container2,
+            apiClient: apiClient2,
+            domainManager: domainManager2,
+            transport: transport2,
+            documentsURL: docsURL2,
+            userDefaultsSuiteName: suite2
+        )
+
+        let album2 = JMAlbumDetail(
+            id: albumId2,
+            name: "Plan B Offline No Quarantine",
+            chapters: [JMChapterSummary(id: chapterId2, sort: 1, name: "第1话")]
+        )
+        _ = try await manager2.enqueue(album: album2, chapters: album2.chapters)
+        await manager2.waitForIdle()
+
+        let offlineImageRequests = await transport2.imageRequests()
+        XCTAssertFalse(offlineImageRequests.isEmpty, "Expected offline page download attempts to hit transport")
+        let allCDNs2 = await domainManager2.imageDomains()
+        for domain in allCDNs2 {
+            let backoff = await domainManager2.imageDomainBackoffUntil(domain)
+            XCTAssertNil(backoff, "Offline URLError.notConnectedToInternet must not quarantine image CDN \(domain)")
+        }
     }
 
     // MARK: - ZIP & XML Helpers

@@ -2733,6 +2733,735 @@ final class JMStage5FeatureTests: XCTestCase {
         XCTAssertEqual(vm.currentPage, 3)
         XCTAssertFalse(vm.hasMore)
     }
+
+    // MARK: - Plan B: AppState Custom Domains & Concurrent Speed-Testing
+
+    @MainActor
+    func testAppStateCustomApiAndImageDomainAddRemoveAndLatencyPruning() async {
+        let appState = AppState(userDefaults: makeIsolatedUserDefaults())
+        let suiteName = "test.JMStage5FeatureTests.customdomains.\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+            UserDefaults.standard.removePersistentDomain(forName: suiteName)
+        }
+
+        let transport = Stage5MockTransport { _, _ in
+            Stage5MockResponse(statusCode: 200, data: Data())
+        }
+        let domainManager = JMDomainManager(transport: transport, userDefaultsSuiteName: suiteName)
+
+        // 1. Custom API domain: invalid rejected, valid added, selected, then removed with latency pruning & fallback.
+        let invalidApi = await appState.addCustomApiDomain("bad host", domainManager: domainManager)
+        XCTAssertNil(invalidApi)
+
+        let addedApi = await appState.addCustomApiDomain(
+            "https://API-STAGE5.EXAMPLE.COM/path",
+            domainManager: domainManager
+        )
+        XCTAssertEqual(addedApi, "api-stage5.example.com")
+        let customApiList = await domainManager.customApiDomains()
+        XCTAssertEqual(customApiList, ["api-stage5.example.com"])
+
+        await appState.selectApiDomain("api-stage5.example.com", domainManager: domainManager)
+        XCTAssertEqual(appState.currentApiDomain, "api-stage5.example.com")
+
+        let builtinApi = JMConstants.builtinApiDomains[0]
+        appState.apiDomainLatencies["api-stage5.example.com"] = JMDomainLatency(
+            domain: "api-stage5.example.com",
+            latencyMs: 32.0,
+            isReachable: true,
+            statusCode: 200
+        )
+        appState.apiDomainLatencies[builtinApi] = JMDomainLatency(
+            domain: builtinApi,
+            latencyMs: 65.0,
+            isReachable: true,
+            statusCode: 200
+        )
+
+        await appState.removeCustomApiDomain("API-STAGE5.EXAMPLE.COM", domainManager: domainManager)
+        let customApiAfterRemove = await domainManager.customApiDomains()
+        let apiPoolAfterRemove = await domainManager.apiDomains()
+        let resolvedApi = await domainManager.currentApiDomain()
+        XCTAssertTrue(customApiAfterRemove.isEmpty)
+        XCTAssertFalse(apiPoolAfterRemove.contains("api-stage5.example.com"))
+        XCTAssertNil(appState.apiDomainLatencies["api-stage5.example.com"])
+        XCTAssertNotNil(appState.apiDomainLatencies[builtinApi])
+        XCTAssertEqual(appState.currentApiDomain, resolvedApi)
+        XCTAssertNotEqual(appState.currentApiDomain, "api-stage5.example.com")
+
+        // 2. Custom image domain: invalid rejected, valid added, selected, then removed with latency pruning & fallback.
+        let invalidImg = await appState.addCustomImageDomain("not-a-domain", domainManager: domainManager)
+        XCTAssertNil(invalidImg)
+
+        let addedImg = await appState.addCustomImageDomain(
+            "https://CDN-STAGE5.EXAMPLE.COM/media",
+            domainManager: domainManager
+        )
+        XCTAssertEqual(addedImg, "cdn-stage5.example.com")
+        let customImgList = await domainManager.customImageDomains()
+        XCTAssertEqual(customImgList, ["cdn-stage5.example.com"])
+
+        await appState.selectImageDomain("cdn-stage5.example.com", domainManager: domainManager)
+        XCTAssertEqual(appState.currentImageDomain, "cdn-stage5.example.com")
+
+        let builtinImg = JMConstants.builtinImageDomains[0]
+        appState.imageDomainLatencies["cdn-stage5.example.com"] = JMDomainLatency(
+            domain: "cdn-stage5.example.com",
+            latencyMs: 28.0,
+            isReachable: true,
+            statusCode: 200
+        )
+        appState.imageDomainLatencies[builtinImg] = JMDomainLatency(
+            domain: builtinImg,
+            latencyMs: 74.0,
+            isReachable: true,
+            statusCode: 200
+        )
+
+        await appState.removeCustomImageDomain("cdn-stage5.example.com", domainManager: domainManager)
+        let customImgAfterRemove = await domainManager.customImageDomains()
+        let imgPoolAfterRemove = await domainManager.imageDomains()
+        let resolvedImg = await domainManager.currentImageDomain()
+        XCTAssertTrue(customImgAfterRemove.isEmpty)
+        XCTAssertFalse(imgPoolAfterRemove.contains("cdn-stage5.example.com"))
+        XCTAssertNil(appState.imageDomainLatencies["cdn-stage5.example.com"])
+        XCTAssertNotNil(appState.imageDomainLatencies[builtinImg])
+        XCTAssertEqual(appState.currentImageDomain, resolvedImg)
+        XCTAssertNotEqual(appState.currentImageDomain, "cdn-stage5.example.com")
+    }
+
+    @MainActor
+    func testAppStateMeasureAllDomainsConcurrentlyMeasuresBothPoolsAndRemeasuresOnNewShunts() async throws {
+        let ts = fixedTimestamp
+        let fixedDate = Date(timeIntervalSince1970: TimeInterval(ts))
+        let tinyJPEG = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+        let chapterPayload = try Self.makeEncryptedEnvelope(
+            jsonObject: [
+                "id": JMDomainManager.latencyProbeChapterId,
+                "name": "Probe Chapter",
+                "series": [],
+                "images": ["00001.webp"]
+            ],
+            timestamp: ts
+        )
+        let d0 = JMConstants.builtinApiDomains[0]
+        let d1 = JMConstants.builtinApiDomains[1]
+        let img2 = JMConstants.builtinImageDomains[2]
+
+        // Case 1: app_shunts discovers a new image host not in initial image pool -> triggers image re-measurement.
+        let initialImageProbeStartedGate = Stage5AsyncGate()
+        let suite1 = "test.JMStage5FeatureTests.measureall.shunt.\(UUID().uuidString)"
+        addTeardownBlock {
+            Task {
+                await initialImageProbeStartedGate.open()
+            }
+            UserDefaults(suiteName: suite1)?.removePersistentDomain(forName: suite1)
+            UserDefaults.standard.removePersistentDomain(forName: suite1)
+        }
+        let transport1 = Stage5MockTransport { request, _ in
+            let host = request.url.host ?? ""
+            switch request.path {
+            case "/chapter":
+                // Guarantee initialImageBranch has snapshotted the pre-shunt imagePool before API branch discovers shunts.
+                await initialImageProbeStartedGate.wait()
+                if host == d1 {
+                    try await Task.sleep(for: .milliseconds(5))
+                    return Stage5MockResponse(statusCode: 200, data: chapterPayload)
+                }
+                if host == d0 {
+                    try await Task.sleep(for: .milliseconds(45))
+                    return Stage5MockResponse(statusCode: 200, data: chapterPayload)
+                }
+                return Stage5MockResponse(statusCode: 503, data: Data())
+            case "/setting":
+                if let shunt = request.queryItems["app_img_shunt"] {
+                    let shuntHost = shunt == "1"
+                        ? "https://cdn-shunt-fast.example.com/"
+                        : "https://\(JMConstants.builtinImageDomains[1])/"
+                    return Stage5MockResponse(
+                        statusCode: 200,
+                        data: try Self.makeEncryptedEnvelope(
+                            jsonObject: ["img_host": shuntHost],
+                            timestamp: ts
+                        )
+                    )
+                }
+                return Stage5MockResponse(
+                    statusCode: 200,
+                    data: try Self.makeEncryptedEnvelope(
+                        jsonObject: [
+                            "jm3_version": "2.3.0",
+                            "img_host": "https://\(JMConstants.builtinImageDomains[0])/",
+                            "app_shunts": [
+                                ["key": 1, "title": "线路一"],
+                                ["key": 2, "title": "线路二"]
+                            ]
+                        ],
+                        timestamp: ts
+                    )
+                )
+            case "/media/albums/1203553_3x4.jpg":
+                await initialImageProbeStartedGate.open()
+                if host == "cdn-shunt-fast.example.com" {
+                    try await Task.sleep(for: .milliseconds(2))
+                    return Stage5MockResponse(statusCode: 200, data: tinyJPEG)
+                }
+                if host == img2 {
+                    try await Task.sleep(for: .milliseconds(40))
+                    return Stage5MockResponse(statusCode: 200, data: tinyJPEG)
+                }
+                return Stage5MockResponse(statusCode: 503, data: Data())
+            default:
+                return Stage5MockResponse(statusCode: 404, data: Data())
+            }
+        }
+        let domainManager1 = JMDomainManager(
+            transport: transport1,
+            userDefaultsSuiteName: suite1,
+            now: { fixedDate }
+        )
+        let apiClient1 = JMApiClient(
+            domainManager: domainManager1,
+            transport: transport1,
+            appVersion: JMConstants.appVersion,
+            timestampProvider: { ts }
+        )
+        let appState1 = AppState(userDefaults: makeIsolatedUserDefaults())
+        XCTAssertFalse(appState1.isMeasuringDomains)
+
+        let outcome1 = await appState1.measureAllDomainsConcurrently(
+            domainManager: domainManager1,
+            apiClient: apiClient1
+        )
+        XCTAssertFalse(appState1.isMeasuringDomains)
+        XCTAssertEqual(outcome1.apiResults.count, JMConstants.builtinApiDomains.count)
+        XCTAssertEqual(outcome1.apiResults.first?.domain, d1)
+        XCTAssertEqual(appState1.currentApiDomain, d1)
+        XCTAssertEqual(appState1.apiDomainLatencies[d1]?.isReachable, true)
+        XCTAssertEqual(appState1.appVersion, "2.3.0")
+
+        // Newly discovered shunt host must be present in final measured results and promoted as fastest.
+        XCTAssertTrue(outcome1.imageResults.contains { $0.domain == "cdn-shunt-fast.example.com" && $0.isReachable })
+        XCTAssertEqual(outcome1.imageResults.first?.domain, "cdn-shunt-fast.example.com")
+        XCTAssertEqual(appState1.currentImageDomain, "cdn-shunt-fast.example.com")
+        XCTAssertEqual(appState1.imageDomainLatencies["cdn-shunt-fast.example.com"]?.isReachable, true)
+
+        let requests1 = await transport1.requests()
+        let img2ProbeCount = requests1.filter {
+            $0.path == "/media/albums/1203553_3x4.jpg" && $0.url.host == img2
+        }.count
+        XCTAssertEqual(img2ProbeCount, 2, "Image pool must be re-measured once new shunt host is discovered")
+
+        // Case 2: No new image hosts discovered -> image pool is measured only once.
+        let suite2 = "test.JMStage5FeatureTests.measureall.noshunt.\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults(suiteName: suite2)?.removePersistentDomain(forName: suite2)
+            UserDefaults.standard.removePersistentDomain(forName: suite2)
+        }
+        let transport2 = Stage5MockTransport { request, _ in
+            let host = request.url.host ?? ""
+            switch request.path {
+            case "/chapter":
+                return host == d0
+                    ? Stage5MockResponse(statusCode: 200, data: chapterPayload)
+                    : Stage5MockResponse(statusCode: 503, data: Data())
+            case "/setting":
+                return Stage5MockResponse(
+                    statusCode: 200,
+                    data: try Self.makeEncryptedEnvelope(
+                        jsonObject: [
+                            "jm3_version": JMConstants.appVersion,
+                            "img_host": "https://\(JMConstants.builtinImageDomains[0])/",
+                            "app_shunts": []
+                        ],
+                        timestamp: ts
+                    )
+                )
+            case "/media/albums/1203553_3x4.jpg":
+                return host == img2
+                    ? Stage5MockResponse(statusCode: 200, data: tinyJPEG)
+                    : Stage5MockResponse(statusCode: 503, data: Data())
+            default:
+                return Stage5MockResponse(statusCode: 404, data: Data())
+            }
+        }
+        let domainManager2 = JMDomainManager(
+            transport: transport2,
+            userDefaultsSuiteName: suite2,
+            now: { fixedDate }
+        )
+        let apiClient2 = JMApiClient(
+            domainManager: domainManager2,
+            transport: transport2,
+            appVersion: JMConstants.appVersion,
+            timestampProvider: { ts }
+        )
+        let appState2 = AppState(userDefaults: makeIsolatedUserDefaults())
+        let outcome2 = await appState2.measureAllDomainsConcurrently(
+            domainManager: domainManager2,
+            apiClient: apiClient2
+        )
+        XCTAssertFalse(appState2.isMeasuringDomains)
+        XCTAssertEqual(outcome2.apiResults.first?.domain, d0)
+        XCTAssertEqual(outcome2.imageResults.first?.domain, img2)
+        XCTAssertEqual(appState2.currentImageDomain, img2)
+
+        let requests2 = await transport2.requests()
+        let totalImageProbes2 = requests2.filter { $0.path == "/media/albums/1203553_3x4.jpg" }.count
+        XCTAssertEqual(totalImageProbes2, JMConstants.builtinImageDomains.count, "Image pool should not be re-measured when no new shunt host was discovered")
+    }
+
+    @MainActor
+    func testAppStateIsMeasuringDomainsRefCountsOverlappingAndConcurrentMeasurements() async throws {
+        let ts = fixedTimestamp
+        let fixedDate = Date(timeIntervalSince1970: TimeInterval(ts))
+        let tinyJPEG = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+        let chapterPayload = try Self.makeEncryptedEnvelope(
+            jsonObject: [
+                "id": JMDomainManager.latencyProbeChapterId,
+                "name": "Probe Chapter",
+                "series": [],
+                "images": ["00001.webp"]
+            ],
+            timestamp: ts
+        )
+        let emptySettingPayload = try Self.makeEncryptedEnvelope(
+            jsonObject: ["jm3_version": JMConstants.appVersion, "app_shunts": []],
+            timestamp: ts
+        )
+
+        let apiStartedGate = Stage5AsyncGate()
+        let apiReleaseGate = Stage5AsyncGate()
+        let imageStartedGate = Stage5AsyncGate()
+        let imageReleaseGate = Stage5AsyncGate()
+
+        let suite1 = "test.JMStage5FeatureTests.refcount.1.\(UUID().uuidString)"
+        let suite2 = "test.JMStage5FeatureTests.refcount.2.\(UUID().uuidString)"
+        addTeardownBlock {
+            Task {
+                await apiStartedGate.open()
+                await apiReleaseGate.open()
+                await imageStartedGate.open()
+                await imageReleaseGate.open()
+            }
+            UserDefaults(suiteName: suite1)?.removePersistentDomain(forName: suite1)
+            UserDefaults(suiteName: suite2)?.removePersistentDomain(forName: suite2)
+            UserDefaults.standard.removePersistentDomain(forName: suite1)
+            UserDefaults.standard.removePersistentDomain(forName: suite2)
+        }
+
+        let transport1 = Stage5MockTransport { request, _ in
+            switch request.path {
+            case "/chapter":
+                await apiStartedGate.open()
+                await apiReleaseGate.wait()
+                return Stage5MockResponse(statusCode: 200, data: chapterPayload)
+            case "/setting":
+                return Stage5MockResponse(statusCode: 200, data: emptySettingPayload)
+            default:
+                return Stage5MockResponse(statusCode: 200, data: tinyJPEG)
+            }
+        }
+        let transport2 = Stage5MockTransport { _, _ in
+            await imageStartedGate.open()
+            await imageReleaseGate.wait()
+            return Stage5MockResponse(statusCode: 200, data: tinyJPEG)
+        }
+
+        let domainManager1 = JMDomainManager(
+            transport: transport1,
+            userDefaultsSuiteName: suite1,
+            now: { fixedDate }
+        )
+        let apiClient1 = JMApiClient(
+            domainManager: domainManager1,
+            transport: transport1,
+            appVersion: JMConstants.appVersion,
+            timestampProvider: { ts }
+        )
+        let domainManager2 = JMDomainManager(
+            transport: transport2,
+            userDefaultsSuiteName: suite2,
+            now: { fixedDate }
+        )
+
+        let appState = AppState(userDefaults: makeIsolatedUserDefaults())
+        XCTAssertFalse(appState.isMeasuringDomains)
+
+        // Start concurrent API+Image measurement; stays in-flight on apiReleaseGate.
+        let concurrentTask = Task {
+            await appState.measureAllDomainsConcurrently(
+                domainManager: domainManager1,
+                apiClient: apiClient1
+            )
+        }
+        await apiStartedGate.wait()
+        XCTAssertTrue(appState.isMeasuringDomains)
+
+        // Start overlapping image-only measurement while first measurement is still in-flight.
+        let overlappingTask = Task {
+            await appState.measureAndSelectFastestImageDomain(domainManager: domainManager2)
+        }
+        await imageStartedGate.wait()
+        XCTAssertTrue(appState.isMeasuringDomains)
+
+        // Finishing the overlapping measurement first must NOT clear isMeasuringDomains prematurely.
+        await imageReleaseGate.open()
+        _ = await overlappingTask.value
+        XCTAssertTrue(appState.isMeasuringDomains, "isMeasuringDomains must remain true while another measurement is active")
+
+        // Once the remaining measurement finishes, isMeasuringDomains returns to false.
+        await apiReleaseGate.open()
+        _ = await concurrentTask.value
+        XCTAssertFalse(appState.isMeasuringDomains)
+    }
+
+    private static func makeEncryptedDomainServerPayload(servers: [String]) throws -> Data {
+        let payloadObject: [String: [String]] = ["Server": servers]
+        let jsonData = try JSONEncoder().encode(payloadObject)
+        let key = Data(JMCrypto.md5Hex(JMConstants.domainServerSecret).utf8)
+        let cipher = try JMCrypto.encryptAES256ECB(data: jsonData, key: key)
+        return Data(cipher.base64EncodedString().utf8)
+    }
+
+    @MainActor
+    func testAppStateSyncNetworkStateDeduplicatesBypassesCacheWarmsUpAndPreservesExplicitSelection() async throws {
+        let ts = fixedTimestamp
+        let fixedDate = Date(timeIntervalSince1970: TimeInterval(ts))
+        let serverURL = "https://svr1.sync.test/newsvr-2025.txt"
+        let domainServerPayload = try Self.makeEncryptedDomainServerPayload(servers: ["api-synced.example.com"])
+
+        let settingStartedGate = Stage5AsyncGate()
+        let settingReleaseGate = Stage5AsyncGate()
+        let shuntReleaseGate = Stage5AsyncGate()
+        let shuntDoneGate = Stage5AsyncGate()
+        let apiHeadGate = Stage5AsyncGate()
+        let imgHeadGate = Stage5AsyncGate()
+
+        let suiteName = "test.JMStage5FeatureTests.syncnetwork.\(UUID().uuidString)"
+        addTeardownBlock {
+            Task {
+                await settingStartedGate.open()
+                await settingReleaseGate.open()
+                await shuntReleaseGate.open()
+                await shuntDoneGate.open()
+                await apiHeadGate.open()
+                await imgHeadGate.open()
+            }
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+            UserDefaults.standard.removePersistentDomain(forName: suiteName)
+        }
+
+        let transport = Stage5MockTransport { request, _ in
+            if request.url.absoluteString == serverURL {
+                return Stage5MockResponse(statusCode: 200, data: domainServerPayload)
+            }
+            if request.method == "HEAD" {
+                if request.path == "/setting" {
+                    await apiHeadGate.open()
+                } else if request.path == "/media/albums/1203553_3x4.jpg" {
+                    await imgHeadGate.open()
+                }
+                return Stage5MockResponse(statusCode: 200, data: Data())
+            }
+            if request.path == "/setting" {
+                if request.queryItems["app_img_shunt"] == "1" {
+                    await shuntReleaseGate.wait()
+                    await shuntDoneGate.open()
+                    return Stage5MockResponse(
+                        statusCode: 200,
+                        data: try Self.makeEncryptedEnvelope(
+                            jsonObject: ["img_host": "https://cdn-sync-shunt.example.com/"],
+                            timestamp: ts
+                        )
+                    )
+                }
+                await settingStartedGate.open()
+                await settingReleaseGate.wait()
+                return Stage5MockResponse(
+                    statusCode: 200,
+                    data: try Self.makeEncryptedEnvelope(
+                        jsonObject: [
+                            "jm3_version": "2.4.0",
+                            "img_host": "https://cdn-sync-server.example.com/",
+                            "app_shunts": [
+                                ["key": 1, "title": "线路一"]
+                            ]
+                        ],
+                        timestamp: ts
+                    )
+                )
+            }
+            return Stage5MockResponse(statusCode: 404, data: Data())
+        }
+
+        let domainManager = JMDomainManager(
+            transport: transport,
+            userDefaultsSuiteName: suiteName,
+            domainServerURLs: [serverURL],
+            now: { fixedDate }
+        )
+        let apiClient = JMApiClient(
+            domainManager: domainManager,
+            transport: transport,
+            appVersion: JMConstants.appVersion,
+            timestampProvider: { ts }
+        )
+        let appState = AppState(userDefaults: makeIsolatedUserDefaults())
+
+        // User explicitly selects a CDN before syncNetworkState runs.
+        let explicitImg = JMConstants.builtinImageDomains[2]
+        await domainManager.selectImageDomain(explicitImg)
+
+        // Launch two concurrent syncNetworkState calls; second call must coalesce onto first task.
+        let sync1 = Task {
+            await appState.syncNetworkState(domainManager: domainManager, apiClient: apiClient)
+        }
+        await settingStartedGate.wait()
+        let sync2 = Task {
+            await appState.syncNetworkState(domainManager: domainManager, apiClient: apiClient)
+        }
+        await Task.yield()
+        await settingReleaseGate.open()
+
+        // syncNetworkState must return promptly without blocking on background shunt discovery (held on shuntReleaseGate).
+        await sync1.value
+        await sync2.value
+
+        XCTAssertEqual(appState.currentApiDomain, "api-synced.example.com")
+        XCTAssertEqual(appState.currentImageDomain, explicitImg)
+        XCTAssertEqual(appState.appVersion, "2.4.0")
+
+        // Release background shunt discovery and wait for both shunt discovery & HEAD warmups to complete.
+        await shuntReleaseGate.open()
+        await shuntDoneGate.wait()
+        await apiHeadGate.wait()
+        await imgHeadGate.wait()
+        for _ in 0..<40 {
+            let pool = await domainManager.imageDomains()
+            if pool.contains("cdn-sync-shunt.example.com") {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        // Explicit image selection must remain preserved while server + shunt hosts were added to the pool.
+        let activeImg = await domainManager.currentImageDomain()
+        let imgPool = await domainManager.imageDomains()
+        XCTAssertEqual(activeImg, explicitImg)
+        XCTAssertEqual(appState.currentImageDomain, explicitImg)
+        XCTAssertTrue(imgPool.contains("cdn-sync-server.example.com"))
+        XCTAssertTrue(imgPool.contains("cdn-sync-shunt.example.com"))
+
+        // Verify deduplication, bypassCache: true (`t=<ts>`), and HEAD warmups.
+        let requests = await transport.requests()
+        let primarySettingRequests = requests.filter {
+            $0.method == "GET" && $0.path == "/setting" && $0.queryItems["app_img_shunt"] == nil
+        }
+        XCTAssertEqual(primarySettingRequests.count, 1, "Concurrent syncNetworkState calls must deduplicate")
+        XCTAssertEqual(primarySettingRequests.first?.queryItems["t"], String(ts))
+
+        let headRequests = requests.filter { $0.method == "HEAD" }
+        XCTAssertTrue(headRequests.contains { $0.path == "/setting" && $0.url.host == "api-synced.example.com" })
+        XCTAssertTrue(headRequests.contains { $0.path == "/media/albums/1203553_3x4.jpg" && $0.url.host == explicitImg })
+    }
+
+    @MainActor
+    func testAppStateMeasureAllDomainsConcurrentlyRetriesAfterRefreshAndProtectsMidMeasurementUserSelection() async throws {
+        let ts = fixedTimestamp
+        let fixedDate = Date(timeIntervalSince1970: TimeInterval(ts))
+        let tinyJPEG = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+        let chapterPayload = try Self.makeEncryptedEnvelope(
+            jsonObject: [
+                "id": JMDomainManager.latencyProbeChapterId,
+                "name": "Probe Chapter",
+                "series": [],
+                "images": ["00001.webp"]
+            ],
+            timestamp: ts
+        )
+        let emptySettingPayload = try Self.makeEncryptedEnvelope(
+            jsonObject: ["jm3_version": JMConstants.appVersion, "app_shunts": []],
+            timestamp: ts
+        )
+
+        // Part A: All initial API domains unreachable -> refreshApiDomains(force: true) -> Phase 2 API retry succeeds.
+        let serverURLA = "https://svr1.retry-a.test/newsvr-2025.txt"
+        let remotePayloadA = try Self.makeEncryptedDomainServerPayload(servers: ["api-recovered-retry.example.com"])
+        let suiteA = "test.JMStage5FeatureTests.measureall.retrya.\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults(suiteName: suiteA)?.removePersistentDomain(forName: suiteA)
+            UserDefaults.standard.removePersistentDomain(forName: suiteA)
+        }
+        let transportA = Stage5MockTransport { request, _ in
+            if request.url.absoluteString == serverURLA {
+                return Stage5MockResponse(statusCode: 200, data: remotePayloadA)
+            }
+            let host = request.url.host ?? ""
+            switch request.path {
+            case "/chapter":
+                return host == "api-recovered-retry.example.com"
+                    ? Stage5MockResponse(statusCode: 200, data: chapterPayload)
+                    : Stage5MockResponse(statusCode: 503, data: Data())
+            case "/setting":
+                return Stage5MockResponse(statusCode: 200, data: emptySettingPayload)
+            case "/media/albums/1203553_3x4.jpg":
+                return host == JMConstants.builtinImageDomains[0]
+                    ? Stage5MockResponse(statusCode: 200, data: tinyJPEG)
+                    : Stage5MockResponse(statusCode: 503, data: Data())
+            default:
+                return Stage5MockResponse(statusCode: 404, data: Data())
+            }
+        }
+        let domainManagerA = JMDomainManager(
+            transport: transportA,
+            userDefaultsSuiteName: suiteA,
+            domainServerURLs: [serverURLA],
+            now: { fixedDate }
+        )
+        let apiClientA = JMApiClient(
+            domainManager: domainManagerA,
+            transport: transportA,
+            appVersion: JMConstants.appVersion,
+            timestampProvider: { ts }
+        )
+        let appStateA = AppState(userDefaults: makeIsolatedUserDefaults())
+
+        let outcomeA = await appStateA.measureAllDomainsConcurrently(
+            domainManager: domainManagerA,
+            apiClient: apiClientA
+        )
+        XCTAssertFalse(appStateA.isMeasuringDomains)
+        XCTAssertEqual(outcomeA.apiResults.first?.domain, "api-recovered-retry.example.com")
+        XCTAssertEqual(outcomeA.apiResults.first?.isReachable, true)
+        XCTAssertEqual(appStateA.currentApiDomain, "api-recovered-retry.example.com")
+        XCTAssertEqual(appStateA.apiDomainLatencies["api-recovered-retry.example.com"]?.isReachable, true)
+
+        let refreshCallsA = (await transportA.requests()).filter { $0.url.absoluteString == serverURLA }
+        XCTAssertEqual(refreshCallsA.count, 1)
+
+        // Part B: Mid-measurement explicit user selection protects BOTH Phase 2 API retry AND Phase 2 shunt image re-measure (#18 #1).
+        let serverURLB = "https://svr1.retry-b.test/newsvr-2025.txt"
+        let userChosenApi = JMConstants.builtinApiDomains[2]
+        let userChosenImg = JMConstants.builtinImageDomains[3]
+        let remotePayloadB = try Self.makeEncryptedDomainServerPayload(
+            servers: ["api-phase2-fast.example.com", userChosenApi]
+        )
+
+        let phase1ApiStartedGate = Stage5AsyncGate()
+        let phase1ApiReleaseGate = Stage5AsyncGate()
+        let initialImageStartedGate = Stage5AsyncGate()
+
+        let suiteB = "test.JMStage5FeatureTests.measureall.retryb.\(UUID().uuidString)"
+        addTeardownBlock {
+            Task {
+                await phase1ApiStartedGate.open()
+                await phase1ApiReleaseGate.open()
+                await initialImageStartedGate.open()
+            }
+            UserDefaults(suiteName: suiteB)?.removePersistentDomain(forName: suiteB)
+            UserDefaults.standard.removePersistentDomain(forName: suiteB)
+        }
+
+        let transportB = Stage5MockTransport { request, _ in
+            if request.url.absoluteString == serverURLB {
+                return Stage5MockResponse(statusCode: 200, data: remotePayloadB)
+            }
+            if request.method == "HEAD" {
+                return Stage5MockResponse(statusCode: 200, data: Data())
+            }
+            let host = request.url.host ?? ""
+            switch request.path {
+            case "/chapter":
+                if host == "api-phase2-fast.example.com" {
+                    try await Task.sleep(for: .milliseconds(2))
+                    return Stage5MockResponse(statusCode: 200, data: chapterPayload)
+                }
+                await phase1ApiStartedGate.open()
+                await phase1ApiReleaseGate.wait()
+                return Stage5MockResponse(statusCode: 503, data: Data())
+            case "/setting":
+                if request.queryItems["app_img_shunt"] == "1" {
+                    return Stage5MockResponse(
+                        statusCode: 200,
+                        data: try Self.makeEncryptedEnvelope(
+                            jsonObject: ["img_host": "https://cdn-phase2-shunt-fast.example.com/"],
+                            timestamp: ts
+                        )
+                    )
+                }
+                return Stage5MockResponse(
+                    statusCode: 200,
+                    data: try Self.makeEncryptedEnvelope(
+                        jsonObject: [
+                            "jm3_version": JMConstants.appVersion,
+                            "img_host": "https://\(JMConstants.builtinImageDomains[0])/",
+                            "app_shunts": [["key": 1, "title": "线路1"]]
+                        ],
+                        timestamp: ts
+                    )
+                )
+            case "/media/albums/1203553_3x4.jpg":
+                await initialImageStartedGate.open()
+                if host == "cdn-phase2-shunt-fast.example.com" {
+                    try await Task.sleep(for: .milliseconds(2))
+                    return Stage5MockResponse(statusCode: 200, data: tinyJPEG)
+                }
+                if host == userChosenImg {
+                    try await Task.sleep(for: .milliseconds(35))
+                    return Stage5MockResponse(statusCode: 200, data: tinyJPEG)
+                }
+                return Stage5MockResponse(statusCode: 503, data: Data())
+            default:
+                return Stage5MockResponse(statusCode: 404, data: Data())
+            }
+        }
+        let domainManagerB = JMDomainManager(
+            transport: transportB,
+            userDefaultsSuiteName: suiteB,
+            domainServerURLs: [serverURLB],
+            now: { fixedDate }
+        )
+        let apiClientB = JMApiClient(
+            domainManager: domainManagerB,
+            transport: transportB,
+            appVersion: JMConstants.appVersion,
+            timestampProvider: { ts }
+        )
+        let appStateB = AppState(userDefaults: makeIsolatedUserDefaults())
+
+        let measureTask = Task {
+            await appStateB.measureAllDomainsConcurrently(
+                domainManager: domainManagerB,
+                apiClient: apiClientB
+            )
+        }
+        await phase1ApiStartedGate.wait()
+        await initialImageStartedGate.wait()
+
+        // User explicitly selects API & image domains while Phase 1 is in flight.
+        await appStateB.selectApiDomain(userChosenApi, domainManager: domainManagerB)
+        await appStateB.selectImageDomain(userChosenImg, domainManager: domainManagerB)
+
+        // Release Phase 1 API probes so Phase 2 API retry & Phase 2 post-shunt image re-measure both execute.
+        await phase1ApiReleaseGate.open()
+        let outcomeB = await measureTask.value
+
+        XCTAssertFalse(appStateB.isMeasuringDomains)
+        // Phase 2 still measured and recorded the faster hosts in latency results...
+        XCTAssertEqual(outcomeB.apiResults.first?.domain, "api-phase2-fast.example.com")
+        XCTAssertEqual(appStateB.apiDomainLatencies["api-phase2-fast.example.com"]?.isReachable, true)
+        XCTAssertEqual(outcomeB.imageResults.first?.domain, "cdn-phase2-shunt-fast.example.com")
+        XCTAssertEqual(appStateB.imageDomainLatencies["cdn-phase2-shunt-fast.example.com"]?.isReachable, true)
+        // ...while preserving the user's mid-measurement explicit selections!
+        XCTAssertEqual(appStateB.currentApiDomain, userChosenApi)
+        let persistedApiB = await domainManagerB.currentApiDomain()
+        XCTAssertEqual(persistedApiB, userChosenApi)
+        XCTAssertEqual(appStateB.currentImageDomain, userChosenImg)
+        let persistedImgB = await domainManagerB.currentImageDomain()
+        XCTAssertEqual(persistedImgB, userChosenImg)
+    }
 }
 
 // MARK: - Thread-Safe Counter Helper
@@ -2795,5 +3524,47 @@ private final class Stage5AtomicString: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         value = newValue
+    }
+}
+
+private actor Stage5AsyncGate {
+    private var isOpen = false
+    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var cancelledIds: Set<UUID> = []
+
+    func wait() async {
+        if isOpen || Task.isCancelled { return }
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if isOpen || cancelledIds.remove(id) != nil {
+                    continuation.resume()
+                } else {
+                    waiters[id] = continuation
+                }
+            }
+        } onCancel: {
+            Task {
+                await self.cancelWaiter(id: id)
+            }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let continuation = waiters.removeValue(forKey: id) {
+            continuation.resume()
+        } else if !isOpen {
+            cancelledIds.insert(id)
+        }
+    }
+
+    func open() {
+        isOpen = true
+        cancelledIds.removeAll()
+        let pending = waiters.values
+        waiters.removeAll()
+        for continuation in pending {
+            continuation.resume()
+        }
     }
 }

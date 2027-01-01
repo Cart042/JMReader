@@ -92,16 +92,32 @@ public actor JMApiClient {
     }
 
     /// Fetches remote app settings, registers the preferred image CDN host, and updates `appVersion` if newer.
-    public func fetchSetting(imageShunt: Int? = nil) async throws -> JMSetting {
+    public func fetchSetting(imageShunt: Int? = nil, bypassCache: Bool = false) async throws -> JMSetting {
+        try await fetchSettingCore(
+            imageShunt: imageShunt,
+            bypassCache: bypassCache,
+            registerImageHost: true
+        )
+    }
+
+    private func fetchSettingCore(
+        imageShunt: Int?,
+        bypassCache: Bool,
+        registerImageHost: Bool
+    ) async throws -> JMSetting {
         var queryItems: [URLQueryItem] = []
         if let imageShunt {
             queryItems.append(URLQueryItem(name: "app_img_shunt", value: String(imageShunt)))
             queryItems.append(URLQueryItem(name: "express", value: ""))
         }
+        if bypassCache {
+            queryItems.append(URLQueryItem(name: "t", value: String(timestampProvider())))
+        }
 
         let setting: JMSetting = try await requestJSON(path: "/setting", queryItems: queryItems)
 
-        if let imgHost = setting.imgHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+        if registerImageHost,
+           let imgHost = setting.imgHost?.trimmingCharacters(in: .whitespacesAndNewlines),
            !imgHost.isEmpty {
             await domainManager.registerImageHost(imgHost)
         }
@@ -113,6 +129,114 @@ public actor JMApiClient {
         }
 
         return setting
+    }
+
+    /// Concurrently discovers image CDN hosts announced across `app_shunts` (or optional `fallbackShuntIds`)
+    /// and registers all deduplicated hosts into `JMDomainManager`.
+    @discardableResult
+    public func discoverImageShuntHosts(
+        from initialSetting: JMSetting? = nil,
+        fallbackShuntIds: [Int] = []
+    ) async -> [String] {
+        let setting: JMSetting?
+        if let initialSetting {
+            setting = initialSetting
+        } else {
+            setting = try? await fetchSettingCore(
+                imageShunt: nil,
+                bypassCache: true,
+                registerImageHost: false
+            )
+        }
+        guard let setting else {
+            return []
+        }
+
+        var rawHosts: [String] = []
+        if let primaryHost = setting.imgHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !primaryHost.isEmpty {
+            rawHosts.append(primaryHost)
+        }
+
+        let sourceKeys = setting.appShunts.isEmpty ? fallbackShuntIds : setting.appShunts.map(\.key)
+        var seenKeys = Set<Int>()
+        var shuntKeys: [Int] = []
+        shuntKeys.reserveCapacity(sourceKeys.count)
+        for key in sourceKeys where seenKeys.insert(key).inserted {
+            shuntKeys.append(key)
+        }
+
+        if !shuntKeys.isEmpty {
+            let maxConcurrency = min(4, shuntKeys.count)
+            let probedHosts: [(offset: Int, host: String?)] = await withTaskGroup(
+                of: (offset: Int, host: String?).self
+            ) { group in
+                var nextIndex = 0
+                while nextIndex < maxConcurrency {
+                    let offset = nextIndex
+                    let key = shuntKeys[offset]
+                    nextIndex += 1
+                    group.addTask {
+                        guard !Task.isCancelled else { return (offset, nil) }
+                        let shuntSetting = try? await self.fetchSettingCore(
+                            imageShunt: key,
+                            bypassCache: true,
+                            registerImageHost: false
+                        )
+                        let trimmed = shuntSetting?.imgHost?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return (offset, trimmed?.isEmpty == false ? trimmed : nil)
+                    }
+                }
+
+                var collected: [(offset: Int, host: String?)] = []
+                collected.reserveCapacity(shuntKeys.count)
+                while let result = await group.next() {
+                    collected.append(result)
+                    if Task.isCancelled {
+                        group.cancelAll()
+                        break
+                    }
+                    if nextIndex < shuntKeys.count {
+                        let offset = nextIndex
+                        let key = shuntKeys[offset]
+                        nextIndex += 1
+                        group.addTask {
+                            guard !Task.isCancelled else { return (offset, nil) }
+                            let shuntSetting = try? await self.fetchSettingCore(
+                                imageShunt: key,
+                                bypassCache: true,
+                                registerImageHost: false
+                            )
+                            let trimmed = shuntSetting?.imgHost?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return (offset, trimmed?.isEmpty == false ? trimmed : nil)
+                        }
+                    }
+                }
+                return collected
+            }
+
+            for item in probedHosts.sorted(by: { $0.offset < $1.offset }) {
+                if let host = item.host {
+                    rawHosts.append(host)
+                }
+            }
+        }
+
+        var seenNormalized = Set<String>()
+        var deduplicatedHosts: [String] = []
+        deduplicatedHosts.reserveCapacity(rawHosts.count)
+        for host in rawHosts {
+            let normalized = JMIdentifier.normalizeDomain(host)
+            guard !normalized.isEmpty, seenNormalized.insert(normalized).inserted else {
+                continue
+            }
+            deduplicatedHosts.append(normalized)
+        }
+
+        guard !deduplicatedHosts.isEmpty else {
+            return []
+        }
+        return await domainManager.registerDiscoveredImageHosts(deduplicatedHosts)
     }
 
     /// Fetches the latest comic releases page (0-indexed).
@@ -996,7 +1120,7 @@ public actor JMApiClient {
             request.setValue(tokenForTimestamp(ts), forHTTPHeaderField: "token")
             request.setValue(JMCrypto.tokenParam(timestamp: ts, version: appVersion), forHTTPHeaderField: "tokenparam")
             request.setValue("*/*", forHTTPHeaderField: "Accept")
-            request.setValue("gzip, deflate", forHTTPHeaderField: "Accept-Encoding")
+            request.setValue(JMConstants.apiAcceptEncoding, forHTTPHeaderField: "Accept-Encoding")
             request.setValue(JMConstants.userAgent, forHTTPHeaderField: "User-Agent")
 
             if formItems != nil || method.uppercased() == "POST" {
@@ -1061,13 +1185,13 @@ public actor JMApiClient {
                 lastError = error
                 if Self.isDomainLevelTransportError(error) {
                     sawDomainLevelFailure = true
+                    await domainManager.reportApiFailure(
+                        failedDomain: domain,
+                        statusCode: nil,
+                        persist: false,
+                        expectedEpoch: startEpoch
+                    )
                 }
-                await domainManager.reportApiFailure(
-                    failedDomain: domain,
-                    statusCode: nil,
-                    persist: false,
-                    expectedEpoch: startEpoch
-                )
                 continue
             }
 
@@ -1160,6 +1284,7 @@ public actor JMApiClient {
                 if commitCookies {
                     commitResponseCookies(capturedCookies, expectedAuthGeneration: sentAuthGeneration)
                 }
+                await domainManager.reportApiSuccess(domain)
                 if promoteOnFirstCandidate || index > 0 || !degradedDomains.isEmpty {
                     await domainManager.promoteApiDomainAfterFailover(domain, expectedEpoch: startEpoch)
                 }
