@@ -143,6 +143,7 @@ public final class ComicReaderViewModel {
 
     private var chapterGeneration: Int = 0
     private var chapterLoadTask: Task<Void, Never>?
+    private var eagerInitialPageTask: Task<Void, Never>?
     private var pageLoadTasks: [Int: PageLoadEntry] = [:]
     private var prefetchMetadataTasks: [String: PrefetchMetadataEntry] = [:]
     private var prefetchImageTasks: [String: PrefetchImagesEntry] = [:]
@@ -535,7 +536,8 @@ public final class ComicReaderViewModel {
                 aid: aid,
                 photoId: photoId,
                 scrambleId: currentScrambleId,
-                radius: JMImageLoader.defaultPreloadRadius
+                forwardCount: JMImageLoader.defaultForwardPreloadCount,
+                backwardCount: JMImageLoader.defaultBackwardPreloadCount
             )
         }
 
@@ -578,7 +580,8 @@ public final class ComicReaderViewModel {
                     aid: aid,
                     photoId: photoId,
                     scrambleId: currentScrambleId,
-                    radius: JMImageLoader.defaultPreloadRadius
+                    forwardCount: JMImageLoader.defaultForwardPreloadCount,
+                    backwardCount: JMImageLoader.defaultBackwardPreloadCount
                 )
             }
         }
@@ -601,7 +604,7 @@ public final class ComicReaderViewModel {
         let latest = await domainManager.currentImageDomain()
         activeImageDomain = latest
         appState.currentImageDomain = latest
-        if latencies.isEmpty, !appState.imageDomainLatencies.isEmpty {
+        if !appState.imageDomainLatencies.isEmpty {
             latencies = appState.imageDomainLatencies
         }
     }
@@ -634,8 +637,11 @@ public final class ComicReaderViewModel {
     }
 
     public func cancelAllTasks() {
+        chapterGeneration += 1
         chapterLoadTask?.cancel()
         chapterLoadTask = nil
+        eagerInitialPageTask?.cancel()
+        eagerInitialPageTask = nil
         cancelInFlightPageTasks()
         for entry in prefetchMetadataTasks.values {
             entry.task.cancel()
@@ -662,6 +668,8 @@ public final class ComicReaderViewModel {
         chapterGeneration += 1
         let generation = chapterGeneration
 
+        eagerInitialPageTask?.cancel()
+        eagerInitialPageTask = nil
         cancelInFlightPageTasks()
 
         isLoadingChapter = true
@@ -747,6 +755,25 @@ public final class ComicReaderViewModel {
         persistReadingProgress(pageIndex: targetIndex)
 
         if !pageFilenames.isEmpty {
+            let expectedGeneration = generation
+            eagerInitialPageTask?.cancel()
+            eagerInitialPageTask = Task { @MainActor [weak self] in
+                defer {
+                    if let self, self.chapterGeneration == expectedGeneration {
+                        self.eagerInitialPageTask = nil
+                    }
+                }
+                guard let self,
+                      !Task.isCancelled,
+                      self.chapterGeneration == expectedGeneration else {
+                    return
+                }
+                await self.loadPageIfNeeded(index: targetIndex)
+            }
+
+            await Task.yield()
+            guard !Task.isCancelled, generation == chapterGeneration else { return }
+
             let seedAid = Self.chapterScrambleAid(photoId: targetPhotoId)
             lastPreloadedIndex = targetIndex
             lastPreloadChapterId = targetPhotoId
@@ -756,7 +783,8 @@ public final class ComicReaderViewModel {
                 aid: seedAid,
                 photoId: targetPhotoId,
                 scrambleId: resolvedScrambleId,
-                radius: JMImageLoader.defaultPreloadRadius
+                forwardCount: JMImageLoader.defaultForwardPreloadCount,
+                backwardCount: JMImageLoader.defaultBackwardPreloadCount
             )
         }
     }

@@ -982,9 +982,11 @@ public struct ComicReaderView: View {
                         .truncationMode(.middle)
 
                     if let latency = viewModel.latencies[viewModel.activeImageDomain] {
-                        Text(latencyBadgeText(latency))
+                        Text(compactLatencyBadgeText(latency))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.white.opacity(0.75))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
 
                     Image(systemName: "chevron.up.chevron.down")
@@ -1340,6 +1342,11 @@ public struct ComicReaderView: View {
                     }
                 }
             }
+            .onAppear {
+                Task {
+                    await viewModel.refreshImageDomains()
+                }
+            }
             .navigationTitle("图床线路")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1354,7 +1361,7 @@ public struct ComicReaderView: View {
     }
 
     private func latencyPill(for latency: JMDomainLatency?) -> some View {
-        let label = latencyBadgeText(latency)
+        let label = detailedLatencyBadgeText(latency)
         let tint = latencyColor(for: latency)
 
         return Text(label)
@@ -1363,12 +1370,32 @@ public struct ComicReaderView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(tint.opacity(0.14), in: Capsule())
+            .fixedSize(horizontal: true, vertical: false)
     }
 
-    private func latencyBadgeText(_ latency: JMDomainLatency?) -> String {
+    private func compactLatencyBadgeText(_ latency: JMDomainLatency) -> String {
+        guard latency.isReachable else { return "不可达" }
+        if let kbps = latency.throughputKBps, kbps.isFinite, kbps > 0 {
+            return Self.formattedThroughput(kbps)
+        }
+        if let ms = latency.ttfbMs ?? latency.latencyMs {
+            return "\(Int(ms.rounded())) ms"
+        }
+        return "可用"
+    }
+
+    private func detailedLatencyBadgeText(_ latency: JMDomainLatency?) -> String {
         guard let latency else { return "未测速" }
         guard latency.isReachable else { return "不可达" }
-        if let ms = latency.latencyMs {
+        let primaryMs = latency.ttfbMs ?? latency.latencyMs
+        if let kbps = latency.throughputKBps, kbps.isFinite, kbps > 0 {
+            let speed = Self.formattedThroughput(kbps)
+            if let ms = primaryMs {
+                return "\(speed) · \(Int(ms.rounded()))ms"
+            }
+            return speed
+        }
+        if let ms = primaryMs {
             return "\(Int(ms.rounded())) ms"
         }
         return "可用"
@@ -1377,10 +1404,35 @@ public struct ComicReaderView: View {
     private func latencyColor(for latency: JMDomainLatency?) -> Color {
         guard let latency else { return .white.opacity(0.55) }
         guard latency.isReachable else { return JMDesignTokens.accent }
-        guard let ms = latency.latencyMs else { return .green }
-        if ms < 350 { return .green }
-        if ms < 900 { return .orange }
+        let primaryMs = latency.ttfbMs ?? latency.latencyMs
+        if let kbps = latency.throughputKBps, kbps.isFinite, kbps > 0 {
+            if kbps >= 1024 {
+                if let ms = primaryMs, ms >= 1200 {
+                    return .orange
+                }
+                return .green
+            }
+            if kbps >= 300 {
+                return .orange
+            }
+            return JMDesignTokens.accent
+        }
+        guard let ms = primaryMs else { return .green }
+        let fastThreshold: Double = latency.ttfbMs != nil ? 350 : 450
+        let moderateThreshold: Double = latency.ttfbMs != nil ? 800 : 1000
+        if ms < fastThreshold { return .green }
+        if ms < moderateThreshold { return .orange }
         return JMDesignTokens.accent
+    }
+
+    private static func formattedThroughput(_ kbps: Double) -> String {
+        if kbps >= 1024 {
+            let mbps = kbps / 1024.0
+            return mbps >= 10
+                ? String(format: "%.0f MB/s", mbps)
+                : String(format: "%.1f MB/s", mbps)
+        }
+        return "\(max(1, Int(kbps.rounded()))) KB/s"
     }
 
     // MARK: - Preference Bindings

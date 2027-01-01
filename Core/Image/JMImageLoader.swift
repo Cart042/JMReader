@@ -87,7 +87,9 @@ public actor JMImageLoader {
     public static let defaultMemoryCacheLimit = 15
     public static let defaultMemoryCacheTotalCostLimit = 96 * 1024 * 1024
     public static let defaultPreloadRadius = 3
-    public static let defaultPreloadConcurrency = 3
+    public static let defaultForwardPreloadCount = 5
+    public static let defaultBackwardPreloadCount = 2
+    public static let defaultPreloadConcurrency = 5
     public static let diskCacheLimitMBDefaultsKey = "jmreader.cache.disk_limit_mb"
     public static let diskCacheLimitOptionsMB: [Int] = [250, 500, 1024, 2048]
     public static let defaultDiskCacheLimitMB: Int = 500
@@ -309,7 +311,7 @@ public actor JMImageLoader {
         )
     }
 
-    // MARK: - Reader Preloading (±3 Pages)
+    // MARK: - Reader Preloading
 
     public static func preloadIndices(
         around currentIndex: Int,
@@ -334,6 +336,44 @@ public actor JMImageLoader {
         return indices
     }
 
+    public static func preloadIndices(
+        around currentIndex: Int,
+        totalCount: Int,
+        forwardCount: Int,
+        backwardCount: Int
+    ) -> [Int] {
+        let clampedForward = max(0, forwardCount)
+        let clampedBackward = max(0, backwardCount)
+        guard totalCount > 0, (clampedForward > 0 || clampedBackward > 0) else { return [] }
+
+        var indices: [Int] = []
+        indices.reserveCapacity(clampedForward + clampedBackward)
+
+        var nextForward = 1
+        var nextBackward = 1
+
+        while nextForward <= clampedForward || nextBackward <= clampedBackward {
+            // Interleave 2 forward pages per 1 backward page (+1, +2, -1, +3, +4, -2, +5, ...)
+            for _ in 0..<2 where nextForward <= clampedForward {
+                let forward = currentIndex + nextForward
+                nextForward += 1
+                if forward >= 0 && forward < totalCount {
+                    indices.append(forward)
+                }
+            }
+
+            if nextBackward <= clampedBackward {
+                let backward = currentIndex - nextBackward
+                nextBackward += 1
+                if backward >= 0 && backward < totalCount {
+                    indices.append(backward)
+                }
+            }
+        }
+
+        return indices
+    }
+
     public func preloadPages(
         around currentIndex: Int,
         filenames: [String],
@@ -343,6 +383,46 @@ public actor JMImageLoader {
         radius: Int = JMImageLoader.defaultPreloadRadius
     ) async {
         let indices = Self.preloadIndices(around: currentIndex, totalCount: filenames.count, radius: radius)
+        await preloadPageIndices(
+            indices,
+            filenames: filenames,
+            aid: aid,
+            photoId: photoId,
+            scrambleId: scrambleId
+        )
+    }
+
+    public func preloadPages(
+        around currentIndex: Int,
+        filenames: [String],
+        aid: Int,
+        photoId: String,
+        scrambleId: Int = JMConstants.defaultScrambleId,
+        forwardCount: Int,
+        backwardCount: Int
+    ) async {
+        let indices = Self.preloadIndices(
+            around: currentIndex,
+            totalCount: filenames.count,
+            forwardCount: forwardCount,
+            backwardCount: backwardCount
+        )
+        await preloadPageIndices(
+            indices,
+            filenames: filenames,
+            aid: aid,
+            photoId: photoId,
+            scrambleId: scrambleId
+        )
+    }
+
+    private func preloadPageIndices(
+        _ indices: [Int],
+        filenames: [String],
+        aid: Int,
+        photoId: String,
+        scrambleId: Int
+    ) async {
         guard !indices.isEmpty else { return }
 
         await withTaskGroup(of: Void.self) { group in
@@ -405,6 +485,30 @@ public actor JMImageLoader {
                 photoId: cleanPhotoId,
                 scrambleId: scrambleId,
                 radius: radius
+            )
+        }
+    }
+
+    public func schedulePreload(
+        around currentIndex: Int,
+        filenames: [String],
+        aid: Int,
+        photoId: String,
+        scrambleId: Int = JMConstants.defaultScrambleId,
+        forwardCount: Int,
+        backwardCount: Int
+    ) {
+        let cleanPhotoId = Self.normalizedResourceID(photoId)
+        preloadTasks[cleanPhotoId]?.cancel()
+        preloadTasks[cleanPhotoId] = Task {
+            await self.preloadPages(
+                around: currentIndex,
+                filenames: filenames,
+                aid: aid,
+                photoId: cleanPhotoId,
+                scrambleId: scrambleId,
+                forwardCount: forwardCount,
+                backwardCount: backwardCount
             )
         }
     }
@@ -787,8 +891,12 @@ public actor JMImageLoader {
             var request = URLRequest(url: url)
             request.httpMethod = "GET"
             request.timeoutInterval = requestTimeout
+            request.httpShouldHandleCookies = false
             for (header, value) in headers {
                 request.setValue(value, forHTTPHeaderField: header)
+            }
+            if request.value(forHTTPHeaderField: "Accept-Encoding") == nil {
+                request.setValue(JMConstants.imageAcceptEncoding, forHTTPHeaderField: "Accept-Encoding")
             }
 
             let data: Data
@@ -800,12 +908,14 @@ public actor JMImageLoader {
                     throw error
                 }
                 lastError = error
-                await domainManager.reportImageFailure(
-                    failedDomain: domain,
-                    statusCode: nil,
-                    persist: false,
-                    expectedEpoch: snapshot.epoch
-                )
+                if Self.isDomainLevelTransportError(error) {
+                    await domainManager.reportImageFailure(
+                        failedDomain: domain,
+                        statusCode: nil,
+                        persist: false,
+                        expectedEpoch: snapshot.epoch
+                    )
+                }
                 continue
             }
 
@@ -863,6 +973,7 @@ public actor JMImageLoader {
 
             storeInMemoryCache(decoded.image, forKey: cacheKey, isCover: isCover)
             scheduleAsyncDiskWrite(decoded.diskPayload, to: diskURL, outputFormat: outputFmt)
+            await domainManager.reportImageSuccess(domain)
             if domain != candidates.first {
                 failoverCounter.increment()
                 await domainManager.promoteImageDomainAfterFailover(domain, expectedEpoch: snapshot.epoch)
@@ -887,8 +998,12 @@ public actor JMImageLoader {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = requestTimeout
+        request.httpShouldHandleCookies = false
         for (header, value) in headers {
             request.setValue(value, forHTTPHeaderField: header)
+        }
+        if request.value(forHTTPHeaderField: "Accept-Encoding") == nil {
+            request.setValue(JMConstants.imageAcceptEncoding, forHTTPHeaderField: "Accept-Encoding")
         }
 
         let (data, response) = try await transport.data(for: request)
@@ -1274,5 +1389,17 @@ public actor JMImageLoader {
             return parsed
         }
         return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private nonisolated static func isDomainLevelTransportError(_ error: any Error) -> Bool {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff:
+                return false
+            default:
+                return true
+            }
+        }
+        return true
     }
 }

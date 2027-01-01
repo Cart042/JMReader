@@ -7,6 +7,7 @@ private struct RecordedImageRequest: Sendable {
     let host: String
     let path: String
     let headers: [String: String]
+    let httpShouldHandleCookies: Bool
 
     func header(_ name: String) -> String? {
         if let exact = headers[name] {
@@ -43,7 +44,8 @@ private actor MockImageHTTPTransport: JMHTTPTransport {
             url: url,
             host: url.host ?? "",
             path: url.path,
-            headers: request.allHTTPHeaderFields ?? [:]
+            headers: request.allHTTPHeaderFields ?? [:],
+            httpShouldHandleCookies: request.httpShouldHandleCookies
         )
         let index = recorded.count
         recorded.append(snapshot)
@@ -570,6 +572,184 @@ final class JMImageLoaderTests: XCTestCase {
         _ = try await env.loader.loadPage(aid: 350000, photoId: "350000", filename: "00001.webp")
         let cached = await env.loader.isPageCachedInMemory(aid: 350000, photoId: "350000", filename: "00001.webp")
         XCTAssertTrue(cached, "memoryCacheTotalCostLimit: 0 must act as NSCache unlimited sentinel rather than clamping to 1 byte")
+    }
+
+    // MARK: - Plan B: Forward-Biased Preloading, Cookie/Encoding Headers & Backoff Recovery
+
+    func testForwardBiasedPreloadIndicesInterleavingBoundaryClampingAndPreloadPages() async throws {
+        XCTAssertEqual(JMImageLoader.defaultForwardPreloadCount, 5)
+        XCTAssertEqual(JMImageLoader.defaultBackwardPreloadCount, 2)
+        XCTAssertEqual(JMImageLoader.defaultPreloadConcurrency, 5)
+
+        // Middle of chapter: 2 forward : 1 backward interleaving (+1, +2, -1, +3, +4, -2, +5).
+        XCTAssertEqual(
+            JMImageLoader.preloadIndices(around: 5, totalCount: 20, forwardCount: 5, backwardCount: 2),
+            [6, 7, 4, 8, 9, 3, 10]
+        )
+
+        // Boundary clamping at start, near start, near end, and end.
+        XCTAssertEqual(
+            JMImageLoader.preloadIndices(around: 0, totalCount: 10, forwardCount: 5, backwardCount: 2),
+            [1, 2, 3, 4, 5]
+        )
+        XCTAssertEqual(
+            JMImageLoader.preloadIndices(around: 1, totalCount: 10, forwardCount: 5, backwardCount: 2),
+            [2, 3, 0, 4, 5, 6]
+        )
+        XCTAssertEqual(
+            JMImageLoader.preloadIndices(around: 8, totalCount: 10, forwardCount: 5, backwardCount: 2),
+            [9, 7, 6]
+        )
+        XCTAssertEqual(
+            JMImageLoader.preloadIndices(around: 9, totalCount: 10, forwardCount: 5, backwardCount: 2),
+            [8, 7]
+        )
+
+        // Edge cases: empty chapter, zero/negative counts, and one-sided windows.
+        XCTAssertEqual(JMImageLoader.preloadIndices(around: 0, totalCount: 0, forwardCount: 5, backwardCount: 2), [])
+        XCTAssertEqual(JMImageLoader.preloadIndices(around: 3, totalCount: 10, forwardCount: 0, backwardCount: 0), [])
+        XCTAssertEqual(JMImageLoader.preloadIndices(around: 3, totalCount: 10, forwardCount: -2, backwardCount: -1), [])
+        XCTAssertEqual(JMImageLoader.preloadIndices(around: 2, totalCount: 10, forwardCount: 3, backwardCount: 0), [3, 4, 5])
+        XCTAssertEqual(JMImageLoader.preloadIndices(around: 5, totalCount: 10, forwardCount: 0, backwardCount: 3), [4, 3, 2])
+
+        // End-to-end forward-biased preloadPages warms exactly +5 forward / -2 backward pages.
+        let fixture = webpFixtureData
+        let env = makeTestEnvironment { _, _ in
+            MockImageResponse(statusCode: 200, data: fixture)
+        }
+        let filenames = (1...12).map { String(format: "%05d.webp", $0) }
+
+        await env.loader.preloadPages(
+            around: 4,
+            filenames: filenames,
+            aid: 510000,
+            photoId: "510000",
+            forwardCount: JMImageLoader.defaultForwardPreloadCount,
+            backwardCount: JMImageLoader.defaultBackwardPreloadCount
+        )
+        await env.loader.flushPendingDiskWrites()
+
+        let requests = await env.transport.requests()
+        let fetchedFiles = Set(requests.map { ($0.path as NSString).lastPathComponent })
+        XCTAssertEqual(requests.count, 7)
+        XCTAssertEqual(
+            fetchedFiles,
+            Set(["00003.webp", "00004.webp", "00006.webp", "00007.webp", "00008.webp", "00009.webp", "00010.webp"])
+        )
+
+        for index in [2, 3, 5, 6, 7, 8, 9] {
+            let file = filenames[index]
+            let inMem = await env.loader.isPageCachedInMemory(aid: 510000, photoId: "510000", filename: file)
+            let onDisk = await env.loader.hasDiskCache(aid: 510000, photoId: "510000", filename: file)
+            XCTAssertTrue(inMem, "Expected \(file) in memory cache")
+            XCTAssertTrue(onDisk, "Expected \(file) in disk cache")
+        }
+        for index in [0, 1, 4, 10, 11] {
+            let file = filenames[index]
+            let onDisk = await env.loader.hasDiskCache(aid: 510000, photoId: "510000", filename: file)
+            XCTAssertFalse(onDisk, "Did not expect \(file) to be preloaded")
+        }
+    }
+
+    func testImageRequestsDisableCookiesAndUseIdentityAcceptEncoding() async throws {
+        let fixture = webpFixtureData
+        let env = makeTestEnvironment { _, _ in
+            MockImageResponse(statusCode: 200, data: fixture)
+        }
+
+        _ = try await env.loader.loadPage(aid: 350000, photoId: "350000", filename: "00001.webp")
+        _ = try await env.loader.loadCover(albumId: "350000")
+        let directURL = try XCTUnwrap(URL(string: "https://cdn-direct.example.com/media/photos/350000/00009.webp"))
+        _ = try await env.loader.loadImage(from: directURL)
+
+        let requests = await env.transport.requests()
+        XCTAssertEqual(requests.count, 3)
+        for req in requests {
+            XCTAssertFalse(req.httpShouldHandleCookies, "Image request \(req.url.absoluteString) must disable cookies")
+            XCTAssertEqual(
+                req.header("Accept-Encoding"),
+                JMConstants.imageAcceptEncoding,
+                "Image request \(req.url.absoluteString) must request identity Accept-Encoding"
+            )
+        }
+    }
+
+    func testSuccessfulCDNFetchClearsImageDomainBackoff() async throws {
+        let fixture = webpFixtureData
+        let fixedDate = Date(timeIntervalSince1970: 1_763_812_800)
+        let suiteName = "test.JMImageLoaderTests.backoff.\(UUID().uuidString)"
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("JMImageLoaderBackoff-\(UUID().uuidString)", isDirectory: true)
+        addTeardownBlock {
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+            UserDefaults.standard.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let transport = MockImageHTTPTransport { _, _ in
+            MockImageResponse(statusCode: 200, data: fixture)
+        }
+        let domainManager = JMDomainManager(
+            transport: transport,
+            userDefaultsSuiteName: suiteName,
+            now: { fixedDate }
+        )
+        let loader = JMImageLoader(
+            domainManager: domainManager,
+            transport: transport,
+            cacheDirectoryURL: tempDir,
+            outputFormat: .png,
+            userDefaultsSuiteName: suiteName
+        )
+
+        // Back off every CDN domain in sequence so d0 wraps back to front while all CDNs are backed off.
+        let allDomains = await domainManager.imageDomains()
+        let d0 = try XCTUnwrap(allDomains.first)
+        let d1 = allDomains[1]
+        for domain in allDomains {
+            _ = await domainManager.reportImageFailure(failedDomain: domain, statusCode: 520)
+        }
+        let backoffBeforeD0 = await domainManager.imageDomainBackoffUntil(d0)
+        let backoffBeforeD1 = await domainManager.imageDomainBackoffUntil(d1)
+        XCTAssertNotNil(backoffBeforeD0)
+        XCTAssertNotNil(backoffBeforeD1)
+
+        // 1. Direct success on d0 clears d0's backoff while leaving d1 backed off.
+        _ = try await loader.loadPage(aid: 350000, photoId: "350000", filename: "00001.webp")
+        let backoffAfterD0 = await domainManager.imageDomainBackoffUntil(d0)
+        let backoffAfterD1StillSet = await domainManager.imageDomainBackoffUntil(d1)
+        XCTAssertNil(backoffAfterD0)
+        XCTAssertNotNil(backoffAfterD1StillSet)
+
+        // 2. Failover from d0 (503) to d1 (200) re-backs off d0 and clears d1's backoff.
+        await transport.setHandler { request, _ in
+            if request.host == d0 {
+                return MockImageResponse(statusCode: 503, data: Data())
+            }
+            return MockImageResponse(statusCode: 200, data: fixture)
+        }
+        _ = try await loader.loadPage(aid: 350000, photoId: "350000", filename: "00002.webp")
+
+        let d0BackedOffAgain = await domainManager.imageDomainBackoffUntil(d0)
+        let d1ClearedOnFailover = await domainManager.imageDomainBackoffUntil(d1)
+        XCTAssertNotNil(d0BackedOffAgain)
+        XCTAssertNil(d1ClearedOnFailover)
+
+        // 3. Offline URLError.notConnectedToInternet must NOT quarantine healthy image domains.
+        await domainManager.reportImageSuccess(d0)
+        await transport.setHandler { _, _ in
+            throw URLError(.notConnectedToInternet)
+        }
+        do {
+            _ = try await loader.loadPage(aid: 350000, photoId: "350000", filename: "00003.webp")
+            XCTFail("Expected loadPage to fail when offline")
+        } catch {
+            // Expected
+        }
+        let d0AfterOffline = await domainManager.imageDomainBackoffUntil(d0)
+        let d1AfterOffline = await domainManager.imageDomainBackoffUntil(d1)
+        XCTAssertNil(d0AfterOffline, "Offline error must not quarantine d0")
+        XCTAssertNil(d1AfterOffline, "Offline error must not quarantine d1")
     }
 }
 

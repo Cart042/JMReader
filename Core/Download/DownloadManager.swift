@@ -2784,8 +2784,12 @@ public actor DownloadManager {
             var request = URLRequest(url: url)
             request.httpMethod = "GET"
             request.timeoutInterval = Self.singleImageTimeout
+            request.httpShouldHandleCookies = false
             for (header, value) in headers {
                 request.setValue(value, forHTTPHeaderField: header)
+            }
+            if request.value(forHTTPHeaderField: "Accept-Encoding") == nil {
+                request.setValue(JMConstants.imageAcceptEncoding, forHTTPHeaderField: "Accept-Encoding")
             }
 
             let data: Data
@@ -2797,7 +2801,9 @@ public actor DownloadManager {
                     return .skipped
                 }
                 lastErrorMessage = error.localizedDescription
-                await domainManager.reportImageFailure(failedDomain: selectedDomain, statusCode: nil)
+                if Self.isDomainLevelTransportError(error) {
+                    await domainManager.reportImageFailure(failedDomain: selectedDomain, statusCode: nil)
+                }
                 continue
             }
 
@@ -2875,6 +2881,7 @@ public actor DownloadManager {
                     try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
                 }
                 try outputData.write(to: job.destinationURL, options: [.atomic])
+                await domainManager.reportImageSuccess(selectedDomain)
                 await domainManager.selectImageDomain(selectedDomain)
                 return .success(job.pageNumber)
             } catch {
@@ -2884,6 +2891,18 @@ public actor DownloadManager {
         }
 
         return .failure(pageNumber: job.pageNumber, errorMessage: lastErrorMessage)
+    }
+
+    private nonisolated static func isDomainLevelTransportError(_ error: any Error) -> Bool {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff:
+                return false
+            default:
+                return true
+            }
+        }
+        return true
     }
 
     // MARK: - Actor State & SwiftData Persistence Helpers
@@ -3406,8 +3425,12 @@ public actor DownloadManager {
             var request = URLRequest(url: url)
             request.httpMethod = "GET"
             request.timeoutInterval = Self.coverDownloadTimeout
+            request.httpShouldHandleCookies = false
             for (header, value) in headers {
                 request.setValue(value, forHTTPHeaderField: header)
+            }
+            if request.value(forHTTPHeaderField: "Accept-Encoding") == nil {
+                request.setValue(JMConstants.imageAcceptEncoding, forHTTPHeaderField: "Accept-Encoding")
             }
 
             let data: Data
@@ -3459,6 +3482,7 @@ public actor DownloadManager {
                     try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
                 }
                 try outputData.write(to: destinationURL, options: [.atomic])
+                await domainManager.reportImageSuccess(domain)
                 return true
             } catch {
                 continue

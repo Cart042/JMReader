@@ -15,8 +15,42 @@ public struct SettingsView: View {
     @State private var isUpdatingNotificationSetting: Bool = false
     @State private var notificationFeedbackMessage: String? = nil
     @State private var isUpdatingAppLock: Bool = false
+    private enum DomainRouteKind: String, CaseIterable, Identifiable {
+        case api
+        case image
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .api:
+                return "API 节点"
+            case .image:
+                return "图床 CDN"
+            }
+        }
+
+        var placeholder: String {
+            switch self {
+            case .api:
+                return "例如 api.example.com 或 https://..."
+            case .image:
+                return "例如 cdn.example.com 或 https://..."
+            }
+        }
+    }
+
     @State private var apiDomains: [String] = JMConstants.builtinApiDomains
     @State private var imageDomains: [String] = JMConstants.builtinImageDomains
+    @State private var customApiDomains: [String] = []
+    @State private var customImageDomains: [String] = []
+    @State private var isCustomDomainSheetPresented: Bool = false
+    @State private var customDomainKind: DomainRouteKind = .api
+    @State private var customDomainInput: String = ""
+    @State private var isUpdatingCustomDomain: Bool = false
+    @State private var customDomainFeedbackMessage: String? = nil
+    @State private var isCustomDomainFeedbackError: Bool = false
+    @FocusState private var isCustomDomainFieldFocused: Bool
     @State private var isMeasuringAll: Bool = false
     @State private var isRefreshingDomains: Bool = false
     @State private var domainFeedbackMessage: String? = nil
@@ -181,6 +215,11 @@ public struct SettingsView: View {
             .onChange(of: appState.currentImageDomain) { _, _ in
                 guard isVisibleInHierarchy else { return }
                 Task { await reloadDomainLists() }
+            }
+            .sheet(isPresented: $isCustomDomainSheetPresented) {
+                customDomainManagementSheet
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
             }
     }
 
@@ -522,6 +561,17 @@ public struct SettingsView: View {
 
     // MARK: - 3. API 与图床线路
 
+    private var totalCustomDomainCount: Int {
+        customApiDomains.count + customImageDomains.count
+    }
+
+    private var customDomainSummarySubtitle: String {
+        if totalCustomDomainCount == 0 {
+            return "添加自建反代或自定义 API / 图床域名"
+        }
+        return "已保存 \(customApiDomains.count) 个 API · \(customImageDomains.count) 个图床"
+    }
+
     private var networkRoutingSection: some View {
         Section {
             HStack(spacing: 10) {
@@ -531,6 +581,7 @@ public struct SettingsView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("当前 API 线路")
+                        .lineLimit(1)
                     Text(appState.currentApiDomain)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
@@ -540,7 +591,7 @@ public struct SettingsView: View {
 
                 Spacer(minLength: 8)
 
-                latencyBadge(for: appState.apiDomainLatencies[appState.currentApiDomain])
+                latencyBadge(for: appState.apiDomainLatencies[appState.currentApiDomain], kind: .api)
 
                 Menu {
                     Button {
@@ -560,7 +611,11 @@ public struct SettingsView: View {
                                 await appState.selectApiDomain(domain)
                             }
                         } label: {
-                            let label = domainMenuLabel(domain, latency: appState.apiDomainLatencies[domain])
+                            let label = domainMenuLabel(
+                                domain,
+                                latency: appState.apiDomainLatencies[domain],
+                                kind: .api
+                            )
                             if domain == appState.currentApiDomain {
                                 Label(label, systemImage: "checkmark")
                             } else {
@@ -571,7 +626,10 @@ public struct SettingsView: View {
                 } label: {
                     Text("切换")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
+                .disabled(isMeasuringAll || appState.isMeasuringDomains)
             }
 
             HStack(spacing: 10) {
@@ -581,6 +639,7 @@ public struct SettingsView: View {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("当前图床 CDN")
+                        .lineLimit(1)
                     Text(appState.currentImageDomain)
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
@@ -590,7 +649,7 @@ public struct SettingsView: View {
 
                 Spacer(minLength: 8)
 
-                latencyBadge(for: appState.imageDomainLatencies[appState.currentImageDomain])
+                latencyBadge(for: appState.imageDomainLatencies[appState.currentImageDomain], kind: .image)
 
                 Menu {
                     Button {
@@ -610,7 +669,11 @@ public struct SettingsView: View {
                                 await appState.selectImageDomain(domain)
                             }
                         } label: {
-                            let label = domainMenuLabel(domain, latency: appState.imageDomainLatencies[domain])
+                            let label = domainMenuLabel(
+                                domain,
+                                latency: appState.imageDomainLatencies[domain],
+                                kind: .image
+                            )
                             if domain == appState.currentImageDomain {
                                 Label(label, systemImage: "checkmark")
                             } else {
@@ -621,7 +684,10 @@ public struct SettingsView: View {
                 } label: {
                     Text("切换")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
+                .disabled(isMeasuringAll || appState.isMeasuringDomains)
             }
 
             Button {
@@ -660,6 +726,41 @@ public struct SettingsView: View {
             }
             .disabled(isRefreshingDomains || isMeasuringAll || appState.isMeasuringDomains)
 
+            Button {
+                customDomainFeedbackMessage = nil
+                isCustomDomainFeedbackError = false
+                isCustomDomainSheetPresented = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "plus.circle")
+                        .foregroundStyle(JMDesignTokens.accent)
+                        .frame(width: 22)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("自定义节点管理")
+                            .foregroundStyle(.primary)
+                        Text(customDomainSummarySubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if totalCustomDomainCount > 0 {
+                        Text("\(totalCustomDomainCount)")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(JMDesignTokens.accent)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(JMDesignTokens.accent.opacity(0.14), in: Capsule())
+                    }
+
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
             if let domainFeedbackMessage, !domainFeedbackMessage.isEmpty {
                 Text(domainFeedbackMessage)
                     .font(.caption)
@@ -668,7 +769,186 @@ public struct SettingsView: View {
         } header: {
             Text("API 与图床线路")
         } footer: {
-            Text("自动从内置及加密远程节点池并发测速并切换至延迟最低的可用线路。")
+            Text("自动从内置、自定义及远程节点池并发测速，API 按首包延迟优选，图床结合下载速率与延迟优选。")
+        }
+    }
+
+    private var customDomainManagementSheet: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("节点类型", selection: $customDomainKind) {
+                        ForEach(DomainRouteKind.allCases) { kind in
+                            Text(kind.title).tag(kind)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(isUpdatingCustomDomain)
+
+                    TextField(customDomainKind.placeholder, text: $customDomainInput)
+                        .focused($isCustomDomainFieldFocused)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .submitLabel(.done)
+                        .onSubmit {
+                            Task {
+                                await submitCustomDomain()
+                            }
+                        }
+
+                    Button {
+                        Task {
+                            await submitCustomDomain()
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "plus.circle.fill")
+                            Text(isUpdatingCustomDomain ? "正在保存..." : "添加\(customDomainKind.title)")
+                            Spacer()
+                            if isUpdatingCustomDomain {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                        }
+                    }
+                    .disabled(
+                        isUpdatingCustomDomain
+                            || customDomainInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    )
+
+                    if let customDomainFeedbackMessage, !customDomainFeedbackMessage.isEmpty {
+                        HStack(alignment: .top, spacing: 6) {
+                            if isCustomDomainFeedbackError {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(JMDesignTokens.accent)
+                                    .padding(.top, 2)
+                            }
+                            Text(customDomainFeedbackMessage)
+                                .font(.caption)
+                                .foregroundStyle(
+                                    isCustomDomainFeedbackError ? JMDesignTokens.accent : Color.secondary
+                                )
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                } header: {
+                    Text("添加自定义节点")
+                } footer: {
+                    Text("支持输入域名、带端口主机或完整 https:// 地址，保存后在远程域名刷新后仍自动保留。")
+                }
+
+                Section {
+                    if customApiDomains.isEmpty {
+                        Text("暂无自定义 API 节点")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(customApiDomains, id: \.self) { domain in
+                            customDomainRow(domain, kind: .api)
+                        }
+                    }
+                } header: {
+                    Text("已保存的自定义 API 节点（\(customApiDomains.count)）")
+                }
+
+                Section {
+                    if customImageDomains.isEmpty {
+                        Text("暂无自定义图床节点")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(customImageDomains, id: \.self) { domain in
+                            customDomainRow(domain, kind: .image)
+                        }
+                    }
+                } header: {
+                    Text("已保存的自定义图床 CDN（\(customImageDomains.count)）")
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .tint(JMDesignTokens.accent)
+            .navigationTitle("自定义节点管理")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") {
+                        isCustomDomainSheetPresented = false
+                    }
+                }
+            }
+            .onAppear {
+                Task {
+                    await reloadDomainLists()
+                }
+            }
+        }
+    }
+
+    private func customDomainRow(_ domain: String, kind: DomainRouteKind) -> some View {
+        let isActive: Bool = switch kind {
+        case .api:
+            domain == appState.currentApiDomain
+        case .image:
+            domain == appState.currentImageDomain
+        }
+
+        return HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(domain)
+                    .font(.subheadline.monospaced())
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                if isActive {
+                    Text("当前使用中")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(JMDesignTokens.accent)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if !isActive {
+                Button("使用") {
+                    Task {
+                        switch kind {
+                        case .api:
+                            await appState.selectApiDomain(domain)
+                        case .image:
+                            await appState.selectImageDomain(domain)
+                        }
+                        await reloadDomainLists()
+                    }
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(JMDesignTokens.accent)
+                .buttonStyle(.borderless)
+                .disabled(isUpdatingCustomDomain)
+            }
+
+            Button(role: .destructive) {
+                Task {
+                    await removeCustomDomain(domain, kind: kind)
+                }
+            } label: {
+                Image(systemName: "trash")
+                    .font(.subheadline)
+            }
+            .buttonStyle(.borderless)
+            .disabled(isUpdatingCustomDomain)
+            .accessibilityLabel("删除自定义节点 \(domain)")
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            Button(role: .destructive) {
+                Task {
+                    await removeCustomDomain(domain, kind: kind)
+                }
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            .disabled(isUpdatingCustomDomain)
         }
     }
 
@@ -825,6 +1105,8 @@ public struct SettingsView: View {
     private func reloadDomainLists() async {
         apiDomains = await JMDomainManager.shared.apiDomains()
         imageDomains = await JMDomainManager.shared.imageDomains()
+        customApiDomains = await JMDomainManager.shared.customApiDomains()
+        customImageDomains = await JMDomainManager.shared.customImageDomains()
         let latestApi = await JMDomainManager.shared.currentApiDomain()
         if appState.currentApiDomain != latestApi {
             appState.currentApiDomain = latestApi
@@ -835,23 +1117,101 @@ public struct SettingsView: View {
         }
     }
 
+    private func submitCustomDomain() async {
+        guard !isUpdatingCustomDomain else { return }
+        let raw = customDomainInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else {
+            customDomainFeedbackMessage = "请输入域名或主机地址"
+            isCustomDomainFeedbackError = true
+            return
+        }
+
+        let targetKind = customDomainKind
+        isUpdatingCustomDomain = true
+        customDomainFeedbackMessage = nil
+        isCustomDomainFeedbackError = false
+        defer { isUpdatingCustomDomain = false }
+
+        let normalizedCandidate = JMIdentifier.normalizeDomain(raw)
+        let alreadyExists: Bool
+        switch targetKind {
+        case .api:
+            alreadyExists = customApiDomains.contains(normalizedCandidate)
+        case .image:
+            alreadyExists = customImageDomains.contains(normalizedCandidate)
+        }
+
+        let added: String?
+        switch targetKind {
+        case .api:
+            added = await appState.addCustomApiDomain(raw)
+        case .image:
+            added = await appState.addCustomImageDomain(raw)
+        }
+
+        guard let added else {
+            customDomainFeedbackMessage = "域名格式无效，请输入有效主机名（如 proxy.example.com）"
+            isCustomDomainFeedbackError = true
+            return
+        }
+
+        isCustomDomainFieldFocused = false
+        await reloadDomainLists()
+        customDomainInput = ""
+        if alreadyExists {
+            customDomainFeedbackMessage = "节点 \(added) 已在自定义列表中"
+            isCustomDomainFeedbackError = false
+        } else {
+            let kindText = targetKind.title
+            customDomainFeedbackMessage = "已添加自定义\(kindText)：\(added)"
+            isCustomDomainFeedbackError = false
+            domainFeedbackMessage = "已添加自定义\(kindText)：\(added)"
+        }
+    }
+
+    private func removeCustomDomain(_ domain: String, kind: DomainRouteKind) async {
+        guard !isUpdatingCustomDomain else { return }
+        isUpdatingCustomDomain = true
+        defer { isUpdatingCustomDomain = false }
+
+        switch kind {
+        case .api:
+            await appState.removeCustomApiDomain(domain)
+        case .image:
+            await appState.removeCustomImageDomain(domain)
+        }
+        await reloadDomainLists()
+        let kindText = kind.title
+        customDomainFeedbackMessage = "已移除自定义\(kindText)：\(domain)"
+        isCustomDomainFeedbackError = false
+        domainFeedbackMessage = "已移除自定义\(kindText)：\(domain)"
+    }
+
     private func measureAndSelectFastestRoutes() async {
         guard !isMeasuringAll else { return }
         isMeasuringAll = true
         domainFeedbackMessage = nil
         defer { isMeasuringAll = false }
 
-        var apiResults = await appState.measureAndSelectFastestApiDomain()
-        if apiResults.allSatisfy({ !$0.isReachable }) {
-            _ = await appState.refreshApiDomains(force: true)
-            apiResults = await appState.measureAndSelectFastestApiDomain()
-        }
-        let imageResults = await appState.measureAndSelectFastestImageDomain()
+        let (apiResults, imageResults) = await appState.measureAllDomainsConcurrently()
         await reloadDomainLists()
 
         let apiReachable = apiResults.filter(\.isReachable).count
         let imageReachable = imageResults.filter(\.isReachable).count
-        domainFeedbackMessage = "测速完成：API 可达 \(apiReachable)/\(apiResults.count)，图床可达 \(imageReachable)/\(imageResults.count)"
+        var summaryParts: [String] = [
+            "测速完成：API 可达 \(apiReachable)/\(apiResults.count)，图床可达 \(imageReachable)/\(imageResults.count)"
+        ]
+        if let bestApi = appState.apiDomainLatencies[appState.currentApiDomain],
+           bestApi.isReachable,
+           let brief = Self.briefApiSummary(for: bestApi) {
+            summaryParts.append("API \(brief)")
+        }
+        if let bestImage = appState.imageDomainLatencies[appState.currentImageDomain],
+           bestImage.isReachable,
+           let brief = Self.briefImageSummary(for: bestImage) {
+            summaryParts.append("图床 \(brief)")
+        }
+        domainFeedbackMessage = summaryParts.joined(separator: " · ")
     }
 
     private func refreshRemoteDomains() async {
@@ -881,35 +1241,159 @@ public struct SettingsView: View {
     }
 
     @ViewBuilder
-    private func latencyBadge(for latency: JMDomainLatency?) -> some View {
-        if let info = latencyPresentation(for: latency) {
+    private func latencyBadge(for latency: JMDomainLatency?, kind: DomainRouteKind) -> some View {
+        if let info = latencyPresentation(for: latency, kind: kind) {
             Text(info.text)
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(info.tint)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3)
                 .background(info.tint.opacity(0.14), in: Capsule())
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 
-    private func latencyPresentation(for latency: JMDomainLatency?) -> (text: String, tint: Color)? {
+    private func latencyPresentation(
+        for latency: JMDomainLatency?,
+        kind: DomainRouteKind
+    ) -> (text: String, tint: Color)? {
         guard let latency else { return nil }
-        if latency.isReachable, let ms = latency.latencyMs {
-            let tint: Color = ms < 350 ? .green : (ms < 900 ? .orange : JMDesignTokens.accent)
-            return ("\(Int(ms.rounded())) ms", tint)
+        guard latency.isReachable else {
+            return ("不可达", JMDesignTokens.accent)
         }
-        if latency.isReachable {
+
+        let primaryMs = latency.ttfbMs ?? latency.latencyMs
+        switch kind {
+        case .api:
+            if let ms = primaryMs {
+                let fastThreshold: Double = latency.ttfbMs != nil ? 350 : 450
+                let moderateThreshold: Double = latency.ttfbMs != nil ? 800 : 1000
+                let tint: Color = ms < fastThreshold
+                    ? .green
+                    : (ms < moderateThreshold ? .orange : JMDesignTokens.accent)
+                return ("\(Int(ms.rounded())) ms", tint)
+            }
+            return ("可用", .green)
+
+        case .image:
+            if let kbps = latency.throughputKBps, kbps.isFinite, kbps > 0 {
+                let tint: Color
+                if kbps >= 1024 {
+                    if let ms = primaryMs, ms >= 1200 {
+                        tint = .orange
+                    } else {
+                        tint = .green
+                    }
+                } else if kbps >= 300 {
+                    tint = .orange
+                } else {
+                    tint = JMDesignTokens.accent
+                }
+                return (Self.formattedThroughput(kbps), tint)
+            }
+            if let ms = primaryMs {
+                let fastThreshold: Double = latency.ttfbMs != nil ? 350 : 450
+                let moderateThreshold: Double = latency.ttfbMs != nil ? 800 : 1000
+                let tint: Color = ms < fastThreshold
+                    ? .green
+                    : (ms < moderateThreshold ? .orange : JMDesignTokens.accent)
+                return ("\(Int(ms.rounded())) ms", tint)
+            }
             return ("可用", .green)
         }
-        return ("不可达", JMDesignTokens.accent)
     }
 
-    private func domainMenuLabel(_ domain: String, latency: JMDomainLatency?) -> String {
+    private func domainMenuLabel(
+        _ domain: String,
+        latency: JMDomainLatency?,
+        kind: DomainRouteKind
+    ) -> String {
         guard let latency else { return domain }
-        if latency.isReachable, let ms = latency.latencyMs {
-            return "\(domain) (\(Int(ms.rounded()))ms)"
+        guard latency.isReachable else { return "\(domain) (不可达)" }
+
+        let primaryMs = latency.ttfbMs ?? latency.latencyMs
+        var parts: [String] = []
+        switch kind {
+        case .api:
+            if let ms = primaryMs {
+                parts.append("\(Int(ms.rounded()))ms")
+            }
+            if let connectMs = latency.connectMs, connectMs >= 1, !latency.isReusedConnection {
+                parts.append("握手\(Int(connectMs.rounded()))ms")
+            }
+            if let proto = Self.formattedProtocol(latency.networkProtocol) {
+                parts.append(proto)
+            }
+
+        case .image:
+            if let kbps = latency.throughputKBps, kbps.isFinite, kbps > 0 {
+                parts.append(Self.formattedThroughput(kbps))
+            }
+            if let ms = primaryMs {
+                parts.append("\(Int(ms.rounded()))ms")
+            }
+            if let proto = Self.formattedProtocol(latency.networkProtocol) {
+                parts.append(proto)
+            }
         }
-        return latency.isReachable ? "\(domain) (可用)" : "\(domain) (不可达)"
+
+        if parts.isEmpty {
+            return "\(domain) (可用)"
+        }
+        return "\(domain) (\(parts.joined(separator: " · ")))"
+    }
+
+    private static func formattedThroughput(_ kbps: Double) -> String {
+        if kbps >= 1024 {
+            let mbps = kbps / 1024.0
+            return mbps >= 10
+                ? String(format: "%.0f MB/s", mbps)
+                : String(format: "%.1f MB/s", mbps)
+        }
+        return "\(max(1, Int(kbps.rounded()))) KB/s"
+    }
+
+    private static func formattedProtocol(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        if lower == "h2" || lower.hasPrefix("h2-") {
+            return "h2"
+        }
+        if lower == "h3" || lower.hasPrefix("h3-") {
+            return "h3"
+        }
+        if lower.hasPrefix("http/1") {
+            return "h1"
+        }
+        return raw
+    }
+
+    private static func briefApiSummary(for latency: JMDomainLatency) -> String? {
+        var parts: [String] = []
+        if let ms = latency.ttfbMs ?? latency.latencyMs {
+            parts.append("\(Int(ms.rounded()))ms")
+        }
+        if let proto = formattedProtocol(latency.networkProtocol) {
+            parts.append(proto)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "/")
+    }
+
+    private static func briefImageSummary(for latency: JMDomainLatency) -> String? {
+        let primaryMs = latency.ttfbMs ?? latency.latencyMs
+        if let kbps = latency.throughputKBps, kbps.isFinite, kbps > 0 {
+            let speed = formattedThroughput(kbps)
+            if let ms = primaryMs {
+                return "\(speed) (\(Int(ms.rounded()))ms)"
+            }
+            return speed
+        }
+        if let ms = primaryMs {
+            return "\(Int(ms.rounded()))ms"
+        }
+        return nil
     }
 
     private static func initialDiskCacheLimitMB() -> Int {

@@ -258,6 +258,13 @@ public final class AppState {
     private var sessionRestoreTaskId: UUID? = nil
     private var networkSyncTask: Task<Void, Never>? = nil
     private var networkSyncTaskId: UUID? = nil
+    private var networkWarmUpTask: Task<Void, Never>? = nil
+    private var networkWarmUpTaskId: UUID? = nil
+    private var connectionWarmUpTask: Task<Void, Never>? = nil
+    private var connectionWarmUpTaskId: UUID? = nil
+    private var userApiSelectionVersion: UInt64 = 0
+    private var userImageSelectionVersion: UInt64 = 0
+    private var domainMeasurementDepth: Int = 0
     private var inFlightReloginTask: Task<JMUserProfile, Error>? = nil
     private var inFlightReloginTaskId: UUID? = nil
     private var reloginGeneration: UInt64 = 0
@@ -669,10 +676,18 @@ public final class AppState {
             _ = await domainManager.refreshApiDomains(force: false)
             self.currentApiDomain = await domainManager.currentApiDomain()
 
-            _ = try? await apiClient.fetchSetting()
+            let setting = try? await apiClient.fetchSetting(bypassCache: true)
             self.currentApiDomain = await domainManager.currentApiDomain()
             self.currentImageDomain = await domainManager.currentImageDomain()
             self.appVersion = await apiClient.currentAppVersion()
+
+            if let setting {
+                self.launchPostSettingWarmUp(
+                    setting: setting,
+                    domainManager: domainManager,
+                    apiClient: apiClient
+                )
+            }
         }
 
         networkSyncTask = task
@@ -680,12 +695,92 @@ public final class AppState {
         await task.value
     }
 
+    private func launchPostSettingWarmUp(
+        setting: JMSetting,
+        domainManager: JMDomainManager,
+        apiClient: JMApiClient
+    ) {
+        networkWarmUpTask?.cancel()
+        let warmUpId = UUID()
+        networkWarmUpTaskId = warmUpId
+        networkWarmUpTask = Task<Void, Never> { @MainActor [weak self] in
+            defer {
+                if let self, self.networkWarmUpTaskId == warmUpId {
+                    self.networkWarmUpTask = nil
+                    self.networkWarmUpTaskId = nil
+                }
+            }
+
+            async let discoveredHosts: [String] = apiClient.discoverImageShuntHosts(from: setting)
+            async let warmUp: Void = domainManager.warmUpActiveConnections()
+            _ = await (discoveredHosts, warmUp)
+
+            guard !Task.isCancelled, let self else { return }
+            self.currentApiDomain = await domainManager.currentApiDomain()
+            self.currentImageDomain = await domainManager.currentImageDomain()
+        }
+    }
+
+    @discardableResult
+    public func addCustomApiDomain(
+        _ rawDomain: String,
+        domainManager: JMDomainManager = .shared
+    ) async -> String? {
+        let added = await domainManager.addCustomApiDomain(rawDomain)
+        currentApiDomain = await domainManager.currentApiDomain()
+        return added
+    }
+
+    public func removeCustomApiDomain(
+        _ domain: String,
+        domainManager: JMDomainManager = .shared
+    ) async {
+        let normalized = JMIdentifier.normalizeDomain(domain)
+        await domainManager.removeCustomApiDomain(domain)
+        let remaining = Set(await domainManager.apiDomains())
+        if !normalized.isEmpty, !remaining.contains(normalized) {
+            apiDomainLatencies.removeValue(forKey: normalized)
+        }
+        if domain != normalized, !remaining.contains(domain) {
+            apiDomainLatencies.removeValue(forKey: domain)
+        }
+        currentApiDomain = await domainManager.currentApiDomain()
+    }
+
+    @discardableResult
+    public func addCustomImageDomain(
+        _ rawDomain: String,
+        domainManager: JMDomainManager = .shared
+    ) async -> String? {
+        let added = await domainManager.addCustomImageDomain(rawDomain)
+        currentImageDomain = await domainManager.currentImageDomain()
+        return added
+    }
+
+    public func removeCustomImageDomain(
+        _ domain: String,
+        domainManager: JMDomainManager = .shared
+    ) async {
+        let normalized = JMIdentifier.normalizeDomain(domain)
+        await domainManager.removeCustomImageDomain(domain)
+        let remaining = Set(await domainManager.imageDomains())
+        if !normalized.isEmpty, !remaining.contains(normalized) {
+            imageDomainLatencies.removeValue(forKey: normalized)
+        }
+        if domain != normalized, !remaining.contains(domain) {
+            imageDomainLatencies.removeValue(forKey: domain)
+        }
+        currentImageDomain = await domainManager.currentImageDomain()
+    }
+
     public func selectImageDomain(
         _ domain: String,
         domainManager: JMDomainManager = .shared
     ) async {
+        userImageSelectionVersion &+= 1
         await domainManager.selectImageDomain(domain)
         currentImageDomain = await domainManager.currentImageDomain()
+        scheduleConnectionWarmUp(domainManager: domainManager)
     }
 
     @discardableResult
@@ -706,9 +801,11 @@ public final class AppState {
             nextDomain = domains[0]
         }
 
+        userImageSelectionVersion &+= 1
         await domainManager.selectImageDomain(nextDomain)
         let resolved = await domainManager.currentImageDomain()
         currentImageDomain = resolved
+        scheduleConnectionWarmUp(domainManager: domainManager)
         return resolved
     }
 
@@ -716,10 +813,11 @@ public final class AppState {
     public func measureAndSelectFastestImageDomain(
         domainManager: JMDomainManager = .shared
     ) async -> [JMDomainLatency] {
-        isMeasuringDomains = true
-        defer { isMeasuringDomains = false }
+        beginDomainMeasurement()
+        defer { endDomainMeasurement() }
 
         let results = await domainManager.measureImageDomains()
+        guard !Task.isCancelled else { return results }
         var mapped: [String: JMDomainLatency] = [:]
         for entry in results {
             mapped[entry.domain] = entry
@@ -733,8 +831,10 @@ public final class AppState {
         _ domain: String,
         domainManager: JMDomainManager = .shared
     ) async {
+        userApiSelectionVersion &+= 1
         await domainManager.selectApiDomain(domain)
         currentApiDomain = await domainManager.currentApiDomain()
+        scheduleConnectionWarmUp(domainManager: domainManager)
     }
 
     @discardableResult
@@ -755,9 +855,11 @@ public final class AppState {
             nextDomain = domains[0]
         }
 
+        userApiSelectionVersion &+= 1
         await domainManager.selectApiDomain(nextDomain)
         let resolved = await domainManager.currentApiDomain()
         currentApiDomain = resolved
+        scheduleConnectionWarmUp(domainManager: domainManager)
         return resolved
     }
 
@@ -765,10 +867,11 @@ public final class AppState {
     public func measureAndSelectFastestApiDomain(
         domainManager: JMDomainManager = .shared
     ) async -> [JMDomainLatency] {
-        isMeasuringDomains = true
-        defer { isMeasuringDomains = false }
+        beginDomainMeasurement()
+        defer { endDomainMeasurement() }
 
         let results = await domainManager.measureApiDomains()
+        guard !Task.isCancelled else { return results }
         var mapped: [String: JMDomainLatency] = [:]
         for entry in results {
             mapped[entry.domain] = entry
@@ -779,6 +882,74 @@ public final class AppState {
     }
 
     @discardableResult
+    public func measureAllDomainsConcurrently(
+        domainManager: JMDomainManager = .shared,
+        apiClient: JMApiClient = .shared
+    ) async -> (apiResults: [JMDomainLatency], imageResults: [JMDomainLatency]) {
+        beginDomainMeasurement()
+        defer { endDomainMeasurement() }
+
+        let startApiSelectionVersion = userApiSelectionVersion
+        let startImageSelectionVersion = userImageSelectionVersion
+        let shouldAutoSelectApi: @Sendable () async -> Bool = { @MainActor [weak self] in
+            guard let self else { return false }
+            return self.userApiSelectionVersion == startApiSelectionVersion
+        }
+
+        async let apiBranch = Self.measureApiAndDiscoverShunts(
+            domainManager: domainManager,
+            apiClient: apiClient,
+            shouldAutoSelectApi: shouldAutoSelectApi
+        )
+        async let initialImageBranch = domainManager.measureImageDomains()
+
+        let (apiOutcome, initialImageResults) = await (apiBranch, initialImageBranch)
+        guard !Task.isCancelled else {
+            return (apiResults: apiOutcome.results, imageResults: initialImageResults)
+        }
+
+        var apiMapped: [String: JMDomainLatency] = [:]
+        for entry in apiOutcome.results {
+            apiMapped[entry.domain] = entry
+        }
+        apiDomainLatencies = apiMapped
+        currentApiDomain = await domainManager.currentApiDomain()
+        appVersion = await apiClient.currentAppVersion()
+
+        guard !Task.isCancelled else {
+            return (apiResults: apiOutcome.results, imageResults: initialImageResults)
+        }
+
+        let measuredImageSet = Set(initialImageResults.map(\.domain))
+        let hasUnmeasuredDiscoveredHost = apiOutcome.discoveredImageHosts.contains { host in
+            let normalized = JMIdentifier.normalizeDomain(host)
+            return !normalized.isEmpty && !measuredImageSet.contains(normalized)
+        }
+
+        let finalImageResults: [JMDomainLatency]
+        if hasUnmeasuredDiscoveredHost {
+            let autoSelectImage = (userImageSelectionVersion == startImageSelectionVersion)
+            finalImageResults = await domainManager.measureImageDomains(
+                autoSelectFastest: autoSelectImage
+            )
+            guard !Task.isCancelled else {
+                return (apiResults: apiOutcome.results, imageResults: finalImageResults)
+            }
+        } else {
+            finalImageResults = initialImageResults
+        }
+
+        var imageMapped: [String: JMDomainLatency] = [:]
+        for entry in finalImageResults {
+            imageMapped[entry.domain] = entry
+        }
+        imageDomainLatencies = imageMapped
+        currentImageDomain = await domainManager.currentImageDomain()
+
+        return (apiResults: apiOutcome.results, imageResults: finalImageResults)
+    }
+
+    @discardableResult
     public func refreshApiDomains(
         force: Bool = true,
         domainManager: JMDomainManager = .shared
@@ -786,6 +957,62 @@ public final class AppState {
         let updated = await domainManager.refreshApiDomains(force: force)
         currentApiDomain = await domainManager.currentApiDomain()
         return updated
+    }
+
+    private func scheduleConnectionWarmUp(domainManager: JMDomainManager) {
+        connectionWarmUpTask?.cancel()
+        let warmUpId = UUID()
+        connectionWarmUpTaskId = warmUpId
+        connectionWarmUpTask = Task<Void, Never> { @MainActor [weak self] in
+            defer {
+                if let self, self.connectionWarmUpTaskId == warmUpId {
+                    self.connectionWarmUpTask = nil
+                    self.connectionWarmUpTaskId = nil
+                }
+            }
+            guard !Task.isCancelled else { return }
+            await domainManager.warmUpActiveConnections()
+        }
+    }
+
+    private func beginDomainMeasurement() {
+        domainMeasurementDepth += 1
+        isMeasuringDomains = true
+    }
+
+    private func endDomainMeasurement() {
+        domainMeasurementDepth = max(0, domainMeasurementDepth - 1)
+        isMeasuringDomains = domainMeasurementDepth > 0
+    }
+
+    private nonisolated static func measureApiAndDiscoverShunts(
+        domainManager: JMDomainManager,
+        apiClient: JMApiClient,
+        shouldAutoSelectApi: @escaping @Sendable () async -> Bool
+    ) async -> (results: [JMDomainLatency], discoveredImageHosts: [String]) {
+        var apiResults = await domainManager.measureApiDomains()
+        guard !Task.isCancelled else {
+            return (results: apiResults, discoveredImageHosts: [])
+        }
+        if apiResults.allSatisfy({ !$0.isReachable }) {
+            _ = await domainManager.refreshApiDomains(force: true)
+            guard !Task.isCancelled else {
+                return (results: apiResults, discoveredImageHosts: [])
+            }
+            let autoSelectApi = await shouldAutoSelectApi()
+            guard !Task.isCancelled else {
+                return (results: apiResults, discoveredImageHosts: [])
+            }
+            apiResults = await domainManager.measureApiDomains(autoSelectFastest: autoSelectApi)
+            guard !Task.isCancelled else {
+                return (results: apiResults, discoveredImageHosts: [])
+            }
+        }
+        var discoveredHosts: [String] = []
+        if apiResults.contains(where: \.isReachable) {
+            discoveredHosts = await apiClient.discoverImageShuntHosts()
+        }
+        return (results: apiResults, discoveredImageHosts: discoveredHosts)
     }
 
     // MARK: - Account Authentication & Session Lifecycle

@@ -176,7 +176,7 @@ final class JMApiClientTests: XCTestCase {
         XCTAssertEqual(request.header("token"), expectedToken)
         XCTAssertEqual(request.header("tokenparam"), "\(timestamp),\(expectedVersion)")
         XCTAssertEqual(request.header("Accept"), "*/*")
-        XCTAssertEqual(request.header("Accept-Encoding"), "gzip, deflate")
+        XCTAssertEqual(request.header("Accept-Encoding"), JMConstants.apiAcceptEncoding)
         XCTAssertEqual(request.header("User-Agent"), JMConstants.userAgent)
     }
 
@@ -2098,5 +2098,465 @@ final class JMApiClientTests: XCTestCase {
         XCTAssertEqual(deletedFlag.next(incrementingBy: 0), 1, "Fallback save must delete stale Keychain entry")
         // Even if Keychain still returns staleData (e.g. delete denied), loadSession picks newer updatedAt.
         XCTAssertEqual(customServiceStore.loadSession()?.jwtToken, "jwt_b_newer")
+    }
+
+    // MARK: - Plan B: Constants, Models, Shunt Discovery, Cache Bypass & Backoff Recovery
+
+    func testConstantsHTTPMetricsTransportDefaultsAndImageShuntDecoding() async throws {
+        XCTAssertEqual(JMConstants.apiAcceptEncoding, "gzip, deflate, br")
+        XCTAssertEqual(JMConstants.imageAcceptEncoding, "identity")
+        XCTAssertEqual(JMConstants.builtinApiDomains.count, 4)
+        XCTAssertEqual(JMConstants.builtinImageDomains.count, 10)
+
+        let sessionConfig = URLSessionHTTPTransport.defaultSession.configuration
+        XCTAssertNil(sessionConfig.httpCookieStorage)
+        XCTAssertFalse(sessionConfig.httpShouldSetCookies)
+        XCTAssertNil(sessionConfig.urlCache)
+
+        let defaultMetrics = JMHTTPMetrics()
+        XCTAssertNil(defaultMetrics.connectMs)
+        XCTAssertNil(defaultMetrics.ttfbMs)
+        XCTAssertNil(defaultMetrics.totalMs)
+        XCTAssertNil(defaultMetrics.networkProtocol)
+        XCTAssertFalse(defaultMetrics.isReusedConnection)
+
+        let fullMetrics = JMHTTPMetrics(
+            connectMs: 42.5,
+            ttfbMs: 18.0,
+            totalMs: 75.5,
+            networkProtocol: "h2",
+            isReusedConnection: true
+        )
+        XCTAssertEqual(fullMetrics.connectMs, 42.5)
+        XCTAssertEqual(fullMetrics.ttfbMs, 18.0)
+        XCTAssertEqual(fullMetrics.totalMs, 75.5)
+        XCTAssertEqual(fullMetrics.networkProtocol, "h2")
+        XCTAssertTrue(fullMetrics.isReusedConnection)
+        XCTAssertEqual(
+            fullMetrics,
+            JMHTTPMetrics(
+                connectMs: 42.5,
+                ttfbMs: 18.0,
+                totalMs: 75.5,
+                networkProtocol: "h2",
+                isReusedConnection: true
+            )
+        )
+
+        // Default JMHTTPTransport.dataWithMetrics(for:) extension delegates to data(for:) with nil metrics.
+        let transport: any JMHTTPTransport = MockHTTPTransport { _, _ in
+            MockHTTPResponse(statusCode: 200, data: Data("metrics-fallback".utf8))
+        }
+        let probeURL = try XCTUnwrap(URL(string: "https://example.com/probe"))
+        let (data, response, metrics) = try await transport.dataWithMetrics(for: URLRequest(url: probeURL))
+        XCTAssertEqual(data, Data("metrics-fallback".utf8))
+        XCTAssertEqual(response.statusCode, 200)
+        XCTAssertNil(metrics)
+
+        // JMImageShunt & JMSetting.appShunts decoding across key/id/value, title/name, string/int, and malformed items.
+        let settingJSON = #"""
+        {
+            "jm3_version": "2.2.1",
+            "img_host": "https://cdn-main.example.com/",
+            "app_shunts": [
+                {"key": 1, "title": "  线路一  "},
+                {"id": "2", "name": "线路二"},
+                {"value": "3"},
+                {"value": 4, "title": "线路四"},
+                {"key": "5", "name": "  线路五 "},
+                {"key": "not-a-number", "title": "无效字符串"},
+                {"title": "缺少主键"},
+                {"key": null, "title": "空主键"},
+                12345
+            ]
+        }
+        """#
+        let decodedSetting = try JSONDecoder().decode(JMSetting.self, from: Data(settingJSON.utf8))
+        XCTAssertEqual(decodedSetting.jm3Version, "2.2.1")
+        XCTAssertEqual(decodedSetting.imgHost, "https://cdn-main.example.com/")
+        XCTAssertEqual(
+            decodedSetting.appShunts,
+            [
+                JMImageShunt(key: 1, title: "线路一"),
+                JMImageShunt(key: 2, title: "线路二"),
+                JMImageShunt(key: 3, title: ""),
+                JMImageShunt(key: 4, title: "线路四"),
+                JMImageShunt(key: 5, title: "线路五")
+            ]
+        )
+        XCTAssertEqual(decodedSetting.appShunts.map(\.id), [1, 2, 3, 4, 5])
+
+        // JMImageShunt Codable round-trip.
+        let encodedShunt = try JSONEncoder().encode(JMImageShunt(key: 7, title: "备用节点"))
+        let roundTrippedShunt = try JSONDecoder().decode(JMImageShunt.self, from: encodedShunt)
+        XCTAssertEqual(roundTrippedShunt, JMImageShunt(key: 7, title: "备用节点"))
+
+        // Missing app_shunts key & default initializer produce empty appShunts.
+        let minimalSetting = try JSONDecoder().decode(JMSetting.self, from: Data(#"{"jm3_version":"2.1.13"}"#.utf8))
+        XCTAssertTrue(minimalSetting.appShunts.isEmpty)
+        XCTAssertTrue(JMSetting().appShunts.isEmpty)
+    }
+
+    func testFetchSettingBypassCacheQueryParameterAndAppShuntsDecoding() async throws {
+        let ts = fixedTimestamp
+        let env = makeTestEnvironment(fixedTimestamp: ts) { request, _ in
+            XCTAssertEqual(request.path, "/setting")
+            let payload: [String: Any] = [
+                "jm3_version": JMConstants.appVersion,
+                "img_host": "https://cdn-setting.example.com/",
+                "app_shunts": [
+                    ["key": 1, "title": "分流1"],
+                    ["id": "2", "name": "分流2"]
+                ]
+            ]
+            return MockHTTPResponse(
+                statusCode: 200,
+                data: try Self.makeEncryptedEnvelope(jsonObject: payload, timestamp: ts)
+            )
+        }
+
+        let defaultSetting = try await env.client.fetchSetting()
+        XCTAssertEqual(
+            defaultSetting.appShunts,
+            [JMImageShunt(key: 1, title: "分流1"), JMImageShunt(key: 2, title: "分流2")]
+        )
+
+        _ = try await env.client.fetchSetting(bypassCache: true)
+        _ = try await env.client.fetchSetting(imageShunt: 2, bypassCache: true)
+
+        let requests = await env.transport.requests()
+        XCTAssertEqual(requests.count, 3)
+        XCTAssertNil(requests[0].queryItems["t"])
+        XCTAssertTrue(requests[0].queryItems.isEmpty)
+
+        XCTAssertEqual(requests[1].queryItems["t"], String(ts))
+        XCTAssertNil(requests[1].queryItems["app_img_shunt"])
+
+        XCTAssertEqual(requests[2].queryItems["app_img_shunt"], "2")
+        XCTAssertEqual(requests[2].queryItems["express"], "")
+        XCTAssertEqual(requests[2].queryItems["t"], String(ts))
+    }
+
+    func testDiscoverImageShuntHostsConcurrentlyPreservesSelectionHandlesPartialFailuresAndEmptyShunts() async throws {
+        let ts = fixedTimestamp
+
+        // 1. Discovers hosts concurrently from app_shunts, deduplicates deterministically,
+        //    tolerates partial shunt failures, and does NOT clobber explicit image selection.
+        let env = makeTestEnvironment(fixedTimestamp: ts) { request, _ in
+            XCTAssertEqual(request.path, "/setting")
+            XCTAssertEqual(request.queryItems["t"], String(ts))
+            let shunt = request.queryItems["app_img_shunt"] ?? ""
+            switch shunt {
+            case "1":
+                return MockHTTPResponse(
+                    statusCode: 200,
+                    data: try Self.makeEncryptedEnvelope(
+                        jsonObject: ["img_host": "https://cdn-shunt-1.example.com/"],
+                        timestamp: ts
+                    )
+                )
+            case "2":
+                // Non-failover API error simulates a broken/retired shunt without rotating API domains.
+                return MockHTTPResponse(
+                    statusCode: 200,
+                    data: Data(#"{"code":400,"data":[],"errorMsg":"shunt unavailable"}"#.utf8)
+                )
+            case "3":
+                return MockHTTPResponse(
+                    statusCode: 200,
+                    data: try Self.makeEncryptedEnvelope(
+                        jsonObject: ["img_host": "HTTPS://CDN-SHUNT-3.EXAMPLE.COM/media"],
+                        timestamp: ts
+                    )
+                )
+            case "4":
+                // Duplicate host of shunt 1 in different casing must deduplicate.
+                return MockHTTPResponse(
+                    statusCode: 200,
+                    data: try Self.makeEncryptedEnvelope(
+                        jsonObject: ["img_host": "CDN-SHUNT-1.EXAMPLE.COM"],
+                        timestamp: ts
+                    )
+                )
+            default:
+                return MockHTTPResponse(statusCode: 400, data: Data(#"{"error":"unexpected shunt"}"#.utf8))
+            }
+        }
+
+        let explicitChoice = JMConstants.builtinImageDomains[1]
+        await env.domainManager.selectImageDomain(explicitChoice)
+
+        let initialSetting = JMSetting(
+            jm3Version: JMConstants.appVersion,
+            imgHost: "https://cdn-primary.example.com/",
+            appShunts: [
+                JMImageShunt(key: 1, title: "A"),
+                JMImageShunt(key: 2, title: "B"),
+                JMImageShunt(key: 2, title: "B-dup"),
+                JMImageShunt(key: 3, title: "C"),
+                JMImageShunt(key: 4, title: "D")
+            ]
+        )
+
+        let discovered = await env.client.discoverImageShuntHosts(from: initialSetting)
+        XCTAssertEqual(
+            discovered,
+            [
+                "cdn-primary.example.com",
+                "cdn-shunt-1.example.com",
+                "cdn-shunt-3.example.com"
+            ]
+        )
+
+        // Explicit user image domain selection must remain untouched.
+        let activeImage = await env.domainManager.currentImageDomain()
+        let explicitFlag = await env.domainManager.isImageDomainExplicitlySelected()
+        let imagePool = await env.domainManager.imageDomains()
+        XCTAssertEqual(activeImage, explicitChoice)
+        XCTAssertTrue(explicitFlag)
+        XCTAssertTrue(imagePool.contains("cdn-primary.example.com"))
+        XCTAssertTrue(imagePool.contains("cdn-shunt-1.example.com"))
+        XCTAssertTrue(imagePool.contains("cdn-shunt-3.example.com"))
+        XCTAssertEqual(imagePool.filter { $0 == "cdn-shunt-1.example.com" }.count, 1)
+
+        // Duplicate shunt key 2 must only be probed once (4 distinct shunt keys: 1, 2, 3, 4).
+        let requests = await env.transport.requests()
+        XCTAssertEqual(requests.count, 4)
+        XCTAssertEqual(Set(requests.compactMap { $0.queryItems["app_img_shunt"] }), Set(["1", "2", "3", "4"]))
+
+        // 2. Empty app_shunts + empty fallbackShuntIds makes ZERO extra network calls.
+        let emptyEnv = makeTestEnvironment(fixedTimestamp: ts) { _, _ in
+            XCTFail("Expected zero extra /setting requests when appShunts and fallbackShuntIds are empty")
+            return MockHTTPResponse(statusCode: 500, data: Data())
+        }
+        let noHostResult = await emptyEnv.client.discoverImageShuntHosts(
+            from: JMSetting(imgHost: nil, appShunts: []),
+            fallbackShuntIds: []
+        )
+        XCTAssertEqual(noHostResult, [])
+
+        let primaryOnlyResult = await emptyEnv.client.discoverImageShuntHosts(
+            from: JMSetting(imgHost: "https://cdn-only-primary.example.com/", appShunts: []),
+            fallbackShuntIds: []
+        )
+        XCTAssertEqual(primaryOnlyResult, ["cdn-only-primary.example.com"])
+        let emptyEnvRequestCount = await emptyEnv.transport.requestCount()
+        XCTAssertEqual(emptyEnvRequestCount, 0)
+
+        // 3. When initialSetting is nil and server returns empty app_shunts, fallbackShuntIds are probed once each.
+        let fallbackEnv = makeTestEnvironment(fixedTimestamp: ts) { request, _ in
+            XCTAssertEqual(request.path, "/setting")
+            XCTAssertEqual(request.queryItems["t"], String(ts))
+            if let shunt = request.queryItems["app_img_shunt"] {
+                return MockHTTPResponse(
+                    statusCode: 200,
+                    data: try Self.makeEncryptedEnvelope(
+                        jsonObject: ["img_host": "https://cdn-fallback-\(shunt).example.com/"],
+                        timestamp: ts
+                    )
+                )
+            }
+            return MockHTTPResponse(
+                statusCode: 200,
+                data: try Self.makeEncryptedEnvelope(
+                    jsonObject: ["jm3_version": JMConstants.appVersion, "app_shunts": []],
+                    timestamp: ts
+                )
+            )
+        }
+        let fallbackDiscovered = await fallbackEnv.client.discoverImageShuntHosts(
+            from: nil,
+            fallbackShuntIds: [1, 2, 1]
+        )
+        XCTAssertEqual(
+            fallbackDiscovered,
+            ["cdn-fallback-1.example.com", "cdn-fallback-2.example.com"]
+        )
+        let fallbackCount = await fallbackEnv.transport.requestCount()
+        XCTAssertEqual(fallbackCount, 3) // 1 initial /setting + 2 unique fallback shunts
+    }
+
+    func testSuccessfulApiCallClearsApiDomainBackoff() async throws {
+        let ts = fixedTimestamp
+        let fixedDate = Date(timeIntervalSince1970: TimeInterval(ts))
+        let suiteName = "test.JMApiClientTests.backoff.\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+            UserDefaults.standard.removePersistentDomain(forName: suiteName)
+        }
+
+        let transport = MockHTTPTransport { _, _ in
+            let payload: [String: Any] = ["jm3_version": JMConstants.appVersion]
+            return MockHTTPResponse(
+                statusCode: 200,
+                data: try Self.makeEncryptedEnvelope(jsonObject: payload, timestamp: ts)
+            )
+        }
+        let domainManager = JMDomainManager(
+            transport: transport,
+            userDefaultsSuiteName: suiteName,
+            now: { fixedDate }
+        )
+        let client = JMApiClient(
+            domainManager: domainManager,
+            transport: transport,
+            appVersion: JMConstants.appVersion,
+            timestampProvider: { ts }
+        )
+
+        // Put every API domain into backoff so the first candidate in fallback order is d0 while backed off.
+        let allDomains = await domainManager.apiDomains()
+        let d0 = try XCTUnwrap(allDomains.first)
+        let d1 = allDomains[1]
+        for domain in allDomains {
+            _ = await domainManager.reportApiFailure(failedDomain: domain, statusCode: 520)
+        }
+        let backoffBeforeD0 = await domainManager.apiDomainBackoffUntil(d0)
+        let backoffBeforeD1 = await domainManager.apiDomainBackoffUntil(d1)
+        XCTAssertNotNil(backoffBeforeD0)
+        XCTAssertNotNil(backoffBeforeD1)
+
+        // A successful API call on d0 must invoke reportApiSuccess(d0) and clear d0's backoff.
+        _ = try await client.fetchSetting()
+
+        let requests = await transport.requests()
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(requests[0].host, d0)
+
+        let backoffAfterD0 = await domainManager.apiDomainBackoffUntil(d0)
+        let backoffAfterD1 = await domainManager.apiDomainBackoffUntil(d1)
+        XCTAssertNil(backoffAfterD0)
+        XCTAssertNotNil(backoffAfterD1)
+    }
+
+    func testDiscoverImageShuntHostsFromNilDoesNotOverwriteNonExplicitActiveImageDomain() async throws {
+        let ts = fixedTimestamp
+        let env = makeTestEnvironment(fixedTimestamp: ts) { request, _ in
+            XCTAssertEqual(request.path, "/setting")
+            XCTAssertEqual(request.queryItems["t"], String(ts))
+            if let shunt = request.queryItems["app_img_shunt"] {
+                return MockHTTPResponse(
+                    statusCode: 200,
+                    data: try Self.makeEncryptedEnvelope(
+                        jsonObject: ["img_host": "https://cdn-shunt-\(shunt).example.com/"],
+                        timestamp: ts
+                    )
+                )
+            }
+            return MockHTTPResponse(
+                statusCode: 200,
+                data: try Self.makeEncryptedEnvelope(
+                    jsonObject: [
+                        "jm3_version": "2.4.0",
+                        "img_host": "https://cdn-setting-override.example.com/",
+                        "app_shunts": [
+                            ["key": 1, "title": "线路1"]
+                        ]
+                    ],
+                    timestamp: ts
+                )
+            )
+        }
+
+        // Move active image domain via failover promotion so hasExplicitImageSelection stays false.
+        let initialExplicit = await env.domainManager.isImageDomainExplicitlySelected()
+        XCTAssertFalse(initialExplicit)
+        let failoverTarget = JMConstants.builtinImageDomains[2]
+        let snapshot = await env.domainManager.candidateImageDomainsWithEpoch()
+        await env.domainManager.promoteImageDomainAfterFailover(failoverTarget, expectedEpoch: snapshot.epoch)
+
+        let activeBefore = await env.domainManager.currentImageDomain()
+        let explicitBefore = await env.domainManager.isImageDomainExplicitlySelected()
+        XCTAssertEqual(activeBefore, failoverTarget)
+        XCTAssertFalse(explicitBefore)
+
+        // discoverImageShuntHosts(from: nil) must NOT overwrite activeImageDomain even when hasExplicitImageSelection == false.
+        let discovered = await env.client.discoverImageShuntHosts(from: nil)
+        XCTAssertEqual(
+            discovered,
+            ["cdn-setting-override.example.com", "cdn-shunt-1.example.com"]
+        )
+
+        let activeAfter = await env.domainManager.currentImageDomain()
+        let explicitAfter = await env.domainManager.isImageDomainExplicitlySelected()
+        let poolAfter = await env.domainManager.imageDomains()
+        let versionAfter = await env.client.currentAppVersion()
+        XCTAssertEqual(activeAfter, failoverTarget)
+        XCTAssertFalse(explicitAfter)
+        XCTAssertTrue(poolAfter.contains("cdn-setting-override.example.com"))
+        XCTAssertTrue(poolAfter.contains("cdn-shunt-1.example.com"))
+        XCTAssertEqual(versionAfter, "2.4.0")
+    }
+
+    func testOfflineURLErrorsDoNotQuarantineApiDomains() async throws {
+        let ts = fixedTimestamp
+        let fixedDate = Date(timeIntervalSince1970: TimeInterval(ts))
+
+        // Offline errors must NOT quarantine/backoff any API domain.
+        for offlineCode in [URLError.Code.notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff] {
+            let suiteName = "test.JMApiClientTests.offline.\(UUID().uuidString)"
+            addTeardownBlock {
+                UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
+                UserDefaults.standard.removePersistentDomain(forName: suiteName)
+            }
+            let transport = MockHTTPTransport { _, _ in
+                throw URLError(offlineCode)
+            }
+            let domainManager = JMDomainManager(
+                transport: transport,
+                userDefaultsSuiteName: suiteName,
+                now: { fixedDate }
+            )
+            let client = JMApiClient(
+                domainManager: domainManager,
+                transport: transport,
+                appVersion: JMConstants.appVersion,
+                timestampProvider: { ts }
+            )
+
+            do {
+                _ = try await client.fetchLatest()
+                XCTFail("Expected allDomainsFailed for offline error \(offlineCode)")
+            } catch let error as JMApiError {
+                guard case .allDomainsFailed = error else {
+                    return XCTFail("Expected .allDomainsFailed, got \(error)")
+                }
+            }
+
+            let allDomains = await domainManager.apiDomains()
+            for domain in allDomains {
+                let backoffUntil = await domainManager.apiDomainBackoffUntil(domain)
+                XCTAssertNil(backoffUntil, "Offline error \(offlineCode) must not quarantine \(domain)")
+            }
+        }
+
+        // Contrast: domain-level .timedOut DOES quarantine failed API domains.
+        let timeoutSuite = "test.JMApiClientTests.timeout.\(UUID().uuidString)"
+        addTeardownBlock {
+            UserDefaults(suiteName: timeoutSuite)?.removePersistentDomain(forName: timeoutSuite)
+            UserDefaults.standard.removePersistentDomain(forName: timeoutSuite)
+        }
+        let timeoutTransport = MockHTTPTransport { _, _ in
+            throw URLError(.timedOut)
+        }
+        let timeoutDomainManager = JMDomainManager(
+            transport: timeoutTransport,
+            userDefaultsSuiteName: timeoutSuite,
+            now: { fixedDate }
+        )
+        let timeoutClient = JMApiClient(
+            domainManager: timeoutDomainManager,
+            transport: timeoutTransport,
+            appVersion: JMConstants.appVersion,
+            timestampProvider: { ts }
+        )
+        do {
+            _ = try await timeoutClient.fetchLatest()
+            XCTFail("Expected allDomainsFailed for timedOut")
+        } catch is JMApiError {
+            // Expected
+        }
+        let d0Backoff = await timeoutDomainManager.apiDomainBackoffUntil(JMConstants.builtinApiDomains[0])
+        XCTAssertNotNil(d0Backoff, "Domain-level timeout must quarantine the failing API domain")
     }
 }

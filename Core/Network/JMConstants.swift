@@ -24,7 +24,13 @@ public enum JMConstants {
         "cdn-msp.jmapiproxy1.cc",
         "cdn-msp.jmapiproxy2.cc",
         "cdn-msp2.jmapiproxy2.cc",
-        "cdn-msp.jmapinodeudzn.net"
+        "cdn-msp.jmapinodeudzn.net",
+        "cdn-msp.jmdanjonproxy.xyz",
+        "cdn-msp.jmdanjonproxy.vip",
+        "cdn-msp2.jmdanjonproxy.vip",
+        "cdn-msp.jmapiproxy3.cc",
+        "cdn-msp2.jmapiproxy3.cc",
+        "cdn-msp3.jmapinodeudzn.net"
     ]
 
     public static let domainServerURLs: [String] = [
@@ -38,6 +44,8 @@ public enum JMConstants {
     public static let userAgent = "Mozilla/5.0 (Linux; Android 9; V1938CT Build/PQ3A.190705.11211812; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/91.0.4472.114 Safari/537.36"
     public static let imageRequestedWith = "com.JMComic3.app"
     public static let imageAccept = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+    public static let apiAcceptEncoding = "gzip, deflate, br"
+    public static let imageAcceptEncoding = "identity"
     public static let defaultAuthor = "default_author"
     public static let searchPageSize = 80
 }
